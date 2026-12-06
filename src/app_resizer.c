@@ -1,0 +1,2110 @@
+/* App Resizer for Windows (v2): one small native .exe, no install, no Python.
+ *
+ * - Grid: tile every window of one app (e.g. 6 Roblox clients) with a visual grid picker
+ *   and a live preview of the screen.
+ * - Resize one window to any size, even below the app's own minimum.
+ * - Drag unlock: drag any window's edge past its minimum size.
+ * - Light / dark / system theme, accent colours, Settings window.
+ * - Auto-update from GitHub Releases (on launch or on request; never polls).
+ *
+ * Technique (same as the Python version): SetWindowPos from the outside, retried with
+ * SWP_NOSENDCHANGING so Windows never asks the app for its minimum size (WM_GETMINMAXINFO).
+ * Drag unlock listens for EVENT_SYSTEM_MOVESIZESTART/END with an *out-of-context*
+ * SetWinEventHook (the accessibility API screen readers use: no DLL is loaded into any other
+ * process) and, only while a drag is in progress, makes the window follow the mouse.
+ * No DLL injection, no SetWindowsHookEx, no reading other processes' memory.
+ *
+ * Resources: no polling while idle. The only timer runs during a window drag when drag unlock
+ * is on. Global keys use RegisterHotKey.
+ *
+ * Build: see build.sh (MinGW-w64).
+ */
+#define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <uxtheme.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <wchar.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <math.h>
+#include <string.h>
+#include <winhttp.h>
+#include <bcrypt.h>
+#include "version.h"
+
+#define APP_TITLE L"App Resizer"
+#define W_(x) L##x
+#define WIDE(x) W_(x)
+#define APP_VERSION WIDE(APP_VERSION_A)
+#define GH_REPO L"trouts779/app-resizer"
+#define UPDATE_API L"https://api.github.com/repos/" GH_REPO L"/releases/latest"
+#define RELEASES_PAGE L"https://github.com/" GH_REPO L"/releases"
+#define MAX_WINS 512
+#define TIMES L"\x00D7"
+#define DOT L"\x00B7"
+#define RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+/* ------------------------------------------------------------------ ids */
+enum {
+    ID_NONE = 0,
+    ID_NAV_GRID = 100, ID_NAV_RESIZE, ID_SETTINGS_BTN,
+    ID_APP = 110, ID_APP_REFRESH, ID_SCREEN, ID_GAP, ID_PICKER, ID_PREVIEW, ID_AUTO,
+    ID_BORDERLESS, ID_TASKBAR, ID_169, ID_TILE_APP, ID_TILE_ALL, ID_BORDERS_BACK,
+    ID_WIN = 130, ID_WIN_REFRESH, ID_W, ID_H, ID_X, ID_Y, ID_READ, ID_ONE_BORDERLESS,
+    ID_APPLY, ID_ONE_BORDER_BACK, ID_DRAG_UNLOCK,
+    ID_TH_SYS = 150, ID_TH_LIGHT, ID_TH_DARK, ID_ACC0, ID_ACC1, ID_ACC2, ID_ACC3, ID_ACC4, ID_ACC5,
+    ID_TOPMOST = 160, ID_STARTUP, ID_HOTKEYS, ID_OPEN_FOLDER, ID_DONE,
+    ID_UPD_AUTO = 170, ID_UPD_CHECK, ID_UPD_PAGE
+};
+enum { HK_TILE = 1, HK_PICK, HK_SHRINK, HK_GROW };
+enum { TIMER_DRAG = 1, TIMER_DRAG_FINAL };
+#define WM_APP_SETGRID (WM_APP + 1)   /* wParam cols, lParam rows (0 = Auto); used by tests */
+#define WM_APP_UPDATE (WM_APP + 2)    /* lParam: UpdateInfo* from the check thread */
+#define WM_APP_DOWNLOADED (WM_APP + 3) /* lParam: UpdateInfo* from the download thread */
+
+/* control kinds */
+enum { K_CARD, K_HEADER, K_TITLE, K_TEXT, K_SUB, K_DYN, K_DYNSUB, K_STATUS,
+       K_EDIT, K_COMBO, K_COMBO_EDIT, K_BTN, K_PRIMARY, K_SEG, K_TOGGLE, K_SWATCH,
+       K_PICKER, K_PREVIEW };
+enum { P_ALL = 0, P_GRID = 1, P_RESIZE = 2 };
+
+/* ------------------------------------------------------------------ types */
+typedef struct { int x, y, w, h; } Rc;
+typedef struct { HWND hwnd; DWORD pid; wchar_t title[256]; wchar_t proc[MAX_PATH]; Rc rect; } WinInfo;
+typedef struct { Rc bounds, work; BOOL primary; } Mon;
+
+typedef struct {
+    int id, kind, win, page, oncard;
+    const wchar_t *text;
+    int x, y, w, h;
+    HWND hwnd;
+    int state, hover;
+} Ctl;
+
+typedef struct {
+    COLORREF bg, card, border, text, sub, btn, btnHover, btnDown, edit, editBorder,
+             toggleOff, desk, taskbar, cellEmpty, cellLine, accent, accentHover, accentText;
+} Theme;
+
+/* ------------------------------------------------------------------ state */
+static HINSTANCE g_inst;
+static HWND g_main, g_settings;
+static HFONT g_font, g_font_bold, g_font_title, g_font_small;
+static int g_font_h = 16;
+static UINT g_dpi = 96;
+static Theme T;
+static HBRUSH g_br_bg, g_br_card, g_br_edit;
+static BOOL g_dark;
+static int g_theme;          /* 0 system, 1 light, 2 dark */
+static int g_accent;         /* index into ACCENTS */
+static int g_page = P_GRID;
+static BOOL g_hotkeys = TRUE, g_topmost = FALSE;
+
+static WinInfo g_wins[MAX_WINS]; static int g_nwins;   /* "one window" list */
+static WinInfo g_tmp[MAX_WINS];                        /* scratch */
+static WinInfo g_cache[MAX_WINS]; static int g_ncache; /* last enumeration, for counting */
+static Mon g_mons[16]; static int g_nmons;
+static wchar_t g_ini[MAX_PATH];
+
+static BOOL g_auto = TRUE;
+static int g_cols = 3, g_rows = 2;     /* chosen grid when not Auto */
+static int g_hc, g_hr;                 /* hovered picker cell (1-based), 0 = none */
+static int g_pc = 3, g_pr = 2;         /* grid the preview shows */
+static int g_app_count;
+
+static wchar_t g_status[512] = L"Ready.";
+static wchar_t g_pick_label[64] = L"Auto";
+static wchar_t g_caption[256] = L"";
+static wchar_t g_upd_title[64] = L"Updates";
+static wchar_t g_upd_status[160] = L"";
+static BOOL g_updating, g_relaunch;
+static wchar_t g_exe[MAX_PATH];
+
+typedef struct { HWND hwnd; LONG_PTR style; } SavedStyle;
+static SavedStyle g_saved[256]; static int g_nsaved;
+
+typedef HRESULT (WINAPI *DwmGetWindowAttribute_t)(HWND, DWORD, PVOID, DWORD);
+typedef HRESULT (WINAPI *DwmSetWindowAttribute_t)(HWND, DWORD, LPCVOID, DWORD);
+typedef UINT (WINAPI *GetDpiForWindow_t)(HWND);
+static DwmGetWindowAttribute_t pDwmGetWindowAttribute;
+static DwmSetWindowAttribute_t pDwmSetWindowAttribute;
+static GetDpiForWindow_t pGetDpiForWindow;
+
+/* drag unlock */
+static HWINEVENTHOOK g_hook;
+static struct { HWND h; RECT r0, last; POINT p0; int ht; BOOL active, have_last; } g_drag;
+
+static const COLORREF ACCENTS[6] = {
+    RGB(0x2F, 0x7B, 0xEA), RGB(0x8B, 0x5C, 0xF6), RGB(0x1F, 0x9D, 0x68),
+    RGB(0xEE, 0x84, 0x14), RGB(0xE5, 0x48, 0x7D), RGB(0xE0, 0x43, 0x43)
+};
+
+#define FRAME_BITS (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+#define BASE_FLAGS (SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+
+/* ------------------------------------------------------------------ layout table */
+static Ctl g_ctl[] = {
+    /* main window, header */
+    { ID_NONE, K_HEADER, 0, P_ALL, 0, APP_TITLE, 20, 12, 150, 28 },
+    { ID_NAV_GRID, K_SEG, 0, P_ALL, 0, L"Grid", 178, 12, 92, 28 },
+    { ID_NAV_RESIZE, K_SEG, 0, P_ALL, 0, L"Resize", 274, 12, 92, 28 },
+    { ID_SETTINGS_BTN, K_BTN, 0, P_ALL, 0, L"Settings", 424, 12, 100, 28 },
+
+    /* grid page */
+    { ID_NONE, K_CARD, 0, P_GRID, 0, NULL, 16, 52, 508, 398 },
+    { ID_NONE, K_TITLE, 0, P_GRID, 1, L"Tile windows in a grid", 32, 64, 300, 20 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"App", 32, 96, 46, 20 },
+    { ID_APP, K_COMBO_EDIT, 0, P_GRID, 1, NULL, 84, 92, 314, 300 },
+    { ID_APP_REFRESH, K_BTN, 0, P_GRID, 1, L"Refresh", 406, 91, 102, 27 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"Screen", 32, 130, 50, 20 },
+    { ID_SCREEN, K_COMBO, 0, P_GRID, 1, NULL, 84, 126, 200, 200 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"Gap", 304, 130, 30, 20 },
+    { ID_GAP, K_EDIT, 0, P_GRID, 1, NULL, 338, 125, 56, 27 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"px", 402, 130, 30, 20 },
+    { ID_PICKER, K_PICKER, 0, P_GRID, 1, NULL, 32, 166, 181, 135 },
+    { ID_PREVIEW, K_PREVIEW, 0, P_GRID, 1, NULL, 232, 166, 276, 135 },
+    { ID_AUTO, K_SEG, 0, P_GRID, 1, L"Auto", 32, 309, 72, 26 },
+    { ID_NONE, K_DYN, 0, P_GRID, 1, g_pick_label, 112, 312, 112, 20 },
+    { ID_NONE, K_DYNSUB, 0, P_GRID, 1, g_caption, 232, 306, 276, 34 },
+    { ID_BORDERLESS, K_TOGGLE, 0, P_GRID, 1, L"Hide title bars", 32, 346, 230, 24 },
+    { ID_TASKBAR, K_TOGGLE, 0, P_GRID, 1, L"Keep the taskbar visible", 276, 346, 232, 24 },
+    { ID_169, K_TOGGLE, 0, P_GRID, 1, L"Auto prefers 16:9 cells (games)", 32, 374, 300, 24 },
+    { ID_TILE_APP, K_PRIMARY, 0, P_GRID, 1, L"Tile this app   (Ctrl+Alt+T)", 32, 406, 206, 32 },
+    { ID_TILE_ALL, K_BTN, 0, P_GRID, 1, L"Tile all on screen", 246, 406, 140, 32 },
+    { ID_BORDERS_BACK, K_BTN, 0, P_GRID, 1, L"Borders back", 394, 406, 114, 32 },
+
+    /* resize page */
+    { ID_NONE, K_CARD, 0, P_RESIZE, 0, NULL, 16, 52, 508, 196 },
+    { ID_NONE, K_TITLE, 0, P_RESIZE, 1, L"Resize one window", 32, 64, 300, 20 },
+    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Window", 32, 96, 50, 20 },
+    { ID_WIN, K_COMBO, 0, P_RESIZE, 1, NULL, 84, 92, 314, 300 },
+    { ID_WIN_REFRESH, K_BTN, 0, P_RESIZE, 1, L"Refresh", 406, 91, 102, 27 },
+    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Width", 32, 130, 44, 20 },
+    { ID_W, K_EDIT, 0, P_RESIZE, 1, NULL, 84, 125, 64, 27 },
+    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Height", 156, 130, 44, 20 },
+    { ID_H, K_EDIT, 0, P_RESIZE, 1, NULL, 202, 125, 64, 27 },
+    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"X", 278, 130, 12, 20 },
+    { ID_X, K_EDIT, 0, P_RESIZE, 1, NULL, 294, 125, 60, 27 },
+    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Y", 364, 130, 12, 20 },
+    { ID_Y, K_EDIT, 0, P_RESIZE, 1, NULL, 380, 125, 60, 27 },
+    { ID_READ, K_BTN, 0, P_RESIZE, 1, L"Current", 448, 125, 60, 27 },
+    { ID_ONE_BORDERLESS, K_TOGGLE, 0, P_RESIZE, 1, L"Hide its title bar and borders", 32, 164, 300, 24 },
+    { ID_APPLY, K_PRIMARY, 0, P_RESIZE, 1, L"Apply size", 32, 200, 140, 32 },
+    { ID_ONE_BORDER_BACK, K_BTN, 0, P_RESIZE, 1, L"Borders back", 180, 200, 120, 32 },
+
+    { ID_NONE, K_CARD, 0, P_RESIZE, 0, NULL, 16, 260, 508, 178 },
+    { ID_NONE, K_TITLE, 0, P_RESIZE, 1, L"Drag past the size limit", 32, 272, 400, 20 },
+    { ID_DRAG_UNLOCK, K_TOGGLE, 0, P_RESIZE, 1, L"Unlock size limits when I drag a window's edge", 32, 300, 476, 24 },
+    { ID_NONE, K_SUB, 0, P_RESIZE, 1,
+      L"Drag the edge of any window and it keeps following your mouse below the app's own minimum size. "
+      L"App Resizer only listens for the start and end of a drag (the same signal screen readers use). "
+      L"Nothing is injected into the app.", 32, 328, 476, 50 },
+    { ID_NONE, K_SUB, 0, P_RESIZE, 1,
+      L"Hotkeys from anywhere:  Ctrl+Alt+T tile the app  " DOT L"  Ctrl+Alt+P pick the window under the mouse  "
+      DOT L"  Ctrl+Alt+Up / Down grow or shrink it by 10%", 32, 386, 476, 40 },
+
+    { ID_NONE, K_STATUS, 0, P_ALL, 0, g_status, 20, 458, 500, 32 },
+
+    /* settings window */
+    { ID_NONE, K_HEADER, 1, P_ALL, 0, L"Settings", 20, 12, 200, 28 },
+    { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 50, 348, 238 },
+    { ID_NONE, K_TITLE, 1, P_ALL, 1, L"Theme", 32, 62, 200, 20 },
+    { ID_TH_SYS, K_SEG, 1, P_ALL, 1, L"System", 32, 86, 100, 28 },
+    { ID_TH_LIGHT, K_SEG, 1, P_ALL, 1, L"Light", 138, 86, 100, 28 },
+    { ID_TH_DARK, K_SEG, 1, P_ALL, 1, L"Dark", 244, 86, 104, 28 },
+    { ID_NONE, K_TITLE, 1, P_ALL, 1, L"Accent colour", 32, 126, 200, 20 },
+    { ID_ACC0, K_SWATCH, 1, P_ALL, 1, L"Blue", 32, 150, 30, 30 },
+    { ID_ACC1, K_SWATCH, 1, P_ALL, 1, L"Purple", 70, 150, 30, 30 },
+    { ID_ACC2, K_SWATCH, 1, P_ALL, 1, L"Green", 108, 150, 30, 30 },
+    { ID_ACC3, K_SWATCH, 1, P_ALL, 1, L"Orange", 146, 150, 30, 30 },
+    { ID_ACC4, K_SWATCH, 1, P_ALL, 1, L"Pink", 184, 150, 30, 30 },
+    { ID_ACC5, K_SWATCH, 1, P_ALL, 1, L"Red", 222, 150, 30, 30 },
+    { ID_TOPMOST, K_TOGGLE, 1, P_ALL, 1, L"Keep App Resizer on top", 32, 196, 316, 24 },
+    { ID_STARTUP, K_TOGGLE, 1, P_ALL, 1, L"Start with Windows (minimised)", 32, 224, 316, 24 },
+    { ID_HOTKEYS, K_TOGGLE, 1, P_ALL, 1, L"Global hotkeys (Ctrl+Alt+T, P, Up, Down)", 32, 252, 316, 24 },
+    { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 300, 348, 124 },
+    { ID_NONE, K_TITLE, 1, P_ALL, 1, g_upd_title, 32, 312, 316, 20 },
+    { ID_UPD_AUTO, K_TOGGLE, 1, P_ALL, 1, L"Check for updates when App Resizer starts", 32, 338, 316, 24 },
+    { ID_UPD_CHECK, K_BTN, 1, P_ALL, 1, L"Check now", 32, 372, 100, 28 },
+    { ID_UPD_PAGE, K_BTN, 1, P_ALL, 1, L"Release notes", 140, 372, 110, 28 },
+    { ID_NONE, K_SUB, 1, P_ALL, 1, g_upd_status, 32, 404, 316, 16 },
+    { ID_OPEN_FOLDER, K_BTN, 1, P_ALL, 0, L"Open settings folder", 16, 438, 170, 32 },
+    { ID_DONE, K_PRIMARY, 1, P_ALL, 0, L"Done", 264, 438, 100, 32 },
+};
+#define NCTL (int)(sizeof g_ctl / sizeof g_ctl[0])
+static const int CLIENT_W[2] = { 540, 380 };
+static const int CLIENT_H[2] = { 496, 486 };
+
+/* ================================================================== helpers */
+static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
+
+static Ctl *find_id(int id)
+{
+    for (int i = 0; i < NCTL; i++) if (g_ctl[i].id == id) return &g_ctl[i];
+    return NULL;
+}
+static Ctl *find_hwnd(HWND h)
+{
+    for (int i = 0; i < NCTL; i++) if (g_ctl[i].hwnd == h && h) return &g_ctl[i];
+    return NULL;
+}
+static HWND ctl(int id) { Ctl *c = find_id(id); return c ? c->hwnd : NULL; }
+static RECT srect(const Ctl *c) { RECT r = { S(c->x), S(c->y), S(c->x + c->w), S(c->y + c->h) }; return r; }
+static HWND win_of(const Ctl *c) { return c->win ? g_settings : g_main; }
+static BOOL visible(const Ctl *c) { return c->win == 1 || c->page == P_ALL || c->page == g_page; }
+
+static int state(int id) { Ctl *c = find_id(id); return c ? c->state : 0; }
+static void set_state(int id, int v)
+{
+    Ctl *c = find_id(id);
+    if (!c) return;
+    c->state = v;
+    if (c->hwnd) InvalidateRect(c->hwnd, NULL, FALSE);
+}
+static BOOL checked(int id) { return state(id) != 0; }
+
+static void invalidate_ctl(int id)
+{
+    Ctl *c = find_id(id);
+    if (!c) return;
+    HWND w = win_of(c);
+    if (!w) return;
+    RECT r = srect(c);
+    InflateRect(&r, S(2), S(2));
+    InvalidateRect(w, &r, FALSE);
+}
+
+static COLORREF mix(COLORREF a, COLORREF b, double t)
+{
+    return RGB((int)(GetRValue(a) * (1 - t) + GetRValue(b) * t),
+               (int)(GetGValue(a) * (1 - t) + GetGValue(b) * t),
+               (int)(GetBValue(a) * (1 - t) + GetBValue(b) * t));
+}
+
+static void enable_dpi_awareness(void)
+{
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    typedef BOOL (WINAPI *Ctx_t)(HANDLE);
+    Ctx_t ctx = (Ctx_t)GetProcAddress(u, "SetProcessDpiAwarenessContext");
+    if (ctx && ctx((HANDLE)(INT_PTR)-4)) return;
+    HMODULE sh = LoadLibraryW(L"shcore.dll");
+    if (sh) {
+        typedef HRESULT (WINAPI *Aw_t)(int);
+        Aw_t aw = (Aw_t)GetProcAddress(sh, "SetProcessDpiAwareness");
+        if (aw && aw(2) == S_OK) return;
+    }
+    typedef BOOL (WINAPI *Old_t)(void);
+    Old_t old = (Old_t)GetProcAddress(u, "SetProcessDPIAware");
+    if (old) old();
+}
+
+/* ================================================================== window queries */
+static BOOL get_rect(HWND h, Rc *out)
+{
+    RECT r;
+    if (!GetWindowRect(h, &r)) return FALSE;
+    *out = (Rc){ r.left, r.top, r.right - r.left, r.bottom - r.top };
+    return TRUE;
+}
+static BOOL get_frame_rect(HWND h, Rc *out)
+{
+    RECT r;
+    if (!pDwmGetWindowAttribute) return FALSE;
+    if (pDwmGetWindowAttribute(h, 9 /*DWMWA_EXTENDED_FRAME_BOUNDS*/, &r, sizeof r) != S_OK) return FALSE;
+    *out = (Rc){ r.left, r.top, r.right - r.left, r.bottom - r.top };
+    return TRUE;
+}
+static BOOL is_cloaked(HWND h)
+{
+    int v = 0;
+    if (!pDwmGetWindowAttribute) return FALSE;
+    return pDwmGetWindowAttribute(h, 14 /*DWMWA_CLOAKED*/, &v, sizeof v) == S_OK && v != 0;
+}
+static void process_name(DWORD pid, wchar_t *out, DWORD cap)
+{
+    out[0] = 0;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return;
+    wchar_t buf[MAX_PATH * 2];
+    DWORD n = MAX_PATH * 2;
+    if (QueryFullProcessImageNameW(p, 0, buf, &n)) {
+        wchar_t *s = wcsrchr(buf, L'\\');
+        lstrcpynW(out, s ? s + 1 : buf, (int)cap);
+    }
+    CloseHandle(p);
+}
+
+typedef struct { WinInfo *arr; int n, cap; } WinList;
+static BOOL CALLBACK enum_cb(HWND h, LPARAM lp)
+{
+    WinList *L = (WinList *)lp;
+    if (L->n >= L->cap) return FALSE;
+    if (!IsWindowVisible(h) || GetWindowTextLengthW(h) == 0) return TRUE;
+    if (GetWindow(h, GW_OWNER)) return TRUE;
+    if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    if (is_cloaked(h)) return TRUE;
+    WinInfo *w = &L->arr[L->n];
+    w->hwnd = h;
+    GetWindowThreadProcessId(h, &w->pid);
+    if (w->pid == GetCurrentProcessId()) return TRUE;
+    GetWindowTextW(h, w->title, 256);
+    process_name(w->pid, w->proc, MAX_PATH);
+    if (!get_rect(h, &w->rect)) return TRUE;
+    L->n++;
+    return TRUE;
+}
+static int list_windows(WinInfo *arr, int cap)
+{
+    WinList L = { arr, 0, cap };
+    EnumWindows(enum_cb, (LPARAM)&L);
+    return L.n;
+}
+
+static BOOL CALLBACK mon_cb(HMONITOR hm, HDC dc, LPRECT r, LPARAM lp)
+{
+    (void)dc; (void)r; (void)lp;
+    if (g_nmons >= 16) return FALSE;
+    MONITORINFO mi = { sizeof mi };
+    if (GetMonitorInfoW(hm, &mi)) {
+        Mon *m = &g_mons[g_nmons++];
+        m->bounds = (Rc){ mi.rcMonitor.left, mi.rcMonitor.top,
+                          mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top };
+        m->work = (Rc){ mi.rcWork.left, mi.rcWork.top,
+                        mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top };
+        m->primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    }
+    return TRUE;
+}
+static int mon_cmp(const void *a, const void *b)
+{
+    const Mon *x = a, *y = b;
+    if (x->primary != y->primary) return x->primary ? -1 : 1;
+    if (x->bounds.x != y->bounds.x) return x->bounds.x - y->bounds.x;
+    return x->bounds.y - y->bounds.y;
+}
+static void load_monitors(void)
+{
+    g_nmons = 0;
+    EnumDisplayMonitors(NULL, NULL, mon_cb, 0);
+    if (g_nmons == 0) {
+        int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+        g_mons[0] = (Mon){ {0, 0, w, h}, {0, 0, w, h}, TRUE };
+        g_nmons = 1;
+    }
+    qsort(g_mons, g_nmons, sizeof(Mon), mon_cmp);
+}
+
+/* ================================================================== resize core */
+static void set_borderless(HWND h, BOOL on)
+{
+    LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE), nw;
+    int i;
+    if (on) {
+        if (!(style & FRAME_BITS)) return;
+        for (i = 0; i < g_nsaved && g_saved[i].hwnd != h; i++) {}
+        if (i == g_nsaved && g_nsaved < 256) { g_saved[g_nsaved].hwnd = h; g_saved[g_nsaved].style = style; g_nsaved++; }
+        nw = style & ~(LONG_PTR)FRAME_BITS;
+    } else {
+        nw = style | FRAME_BITS;
+        for (i = 0; i < g_nsaved; i++) {
+            if (g_saved[i].hwnd == h) { nw = g_saved[i].style; g_saved[i] = g_saved[--g_nsaved]; break; }
+        }
+        if (nw == style) return;
+    }
+    SetWindowLongPtrW(h, GWL_STYLE, nw);
+    SetWindowPos(h, NULL, 0, 0, 0, 0, BASE_FLAGS | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+}
+
+static BOOL close_size(const Rc *a, const Rc *b) { return abs(a->w - b->w) <= 2 && abs(a->h - b->h) <= 2; }
+
+static BOOL force_resize(HWND h, int x, int y, int w, int hh, BOOL borderless,
+                         BOOL visible_frame, int settle_ms, const wchar_t **note)
+{
+    Rc target, now, outer, frame;
+    UINT flags = BASE_FLAGS;
+    int attempt;
+    *note = L"";
+    if (!IsWindow(h)) { *note = L"window no longer exists"; return FALSE; }
+    if (IsIconic(h) || IsZoomed(h)) ShowWindow(h, SW_RESTORE);
+    if (borderless) set_borderless(h, TRUE);
+    if (w < 1) w = 1;
+    if (hh < 1) hh = 1;
+    target = (Rc){ x, y, w, hh };
+    if (visible_frame && get_rect(h, &outer) && get_frame_rect(h, &frame)) {
+        int l = frame.x - outer.x, t = frame.y - outer.y;
+        int r = (outer.x + outer.w) - (frame.x + frame.w);
+        int b = (outer.y + outer.h) - (frame.y + frame.h);
+        if (l >= 0 && t >= 0 && r >= 0 && b >= 0 && l < 40 && t < 40 && r < 40 && b < 40)
+            target = (Rc){ x - l, y - t, w + l + r, hh + t + b };
+    }
+    if (IsHungAppWindow(h)) flags |= SWP_ASYNCWINDOWPOS | SWP_NOSENDCHANGING;
+    for (attempt = 0; attempt < 2; attempt++) {
+        UINT extra = attempt ? SWP_NOSENDCHANGING : 0;
+        SetLastError(0);
+        if (!SetWindowPos(h, NULL, target.x, target.y, target.w, target.h, flags | extra)
+            && GetLastError() == ERROR_ACCESS_DENIED) {
+            *note = L"access denied: that app runs as administrator, so run App Resizer as administrator too";
+            return FALSE;
+        }
+        if (get_rect(h, &now) && close_size(&now, &target)) break;
+    }
+    if (attempt == 2) *note = L"the app or Windows refused that size";
+    if (settle_ms > 0) {
+        Sleep(settle_ms);
+        if (get_rect(h, &now) && !close_size(&now, &target) && !**note)
+            *note = L"the app resized itself back after the change";
+    }
+    return get_rect(h, &now) && close_size(&now, &target);
+}
+
+/* ================================================================== grid math */
+static void splits(int total, int parts, int *out)
+{
+    int base = total / parts, extra = total % parts;
+    for (int i = 0; i < parts; i++) out[i] = base + (i >= parts - extra ? 1 : 0);
+}
+static int cell_rects(Rc area, int cols, int rows, int gap, Rc *out, int cap)
+{
+    int xs[64], ys[64], n = 0, y;
+    int uw = area.w - gap * (cols + 1), uh = area.h - gap * (rows + 1);
+    if (cols < 1 || rows < 1 || cols > 64 || rows > 64 || uw < cols || uh < rows) return 0;
+    splits(uw, cols, xs);
+    splits(uh, rows, ys);
+    y = area.y + gap;
+    for (int r = 0; r < rows; r++) {
+        int x = area.x + gap;
+        for (int c = 0; c < cols; c++) {
+            if (n < cap) out[n++] = (Rc){ x, y, xs[c], ys[r] };
+            x += xs[c] + gap;
+        }
+        y += ys[r] + gap;
+    }
+    return n;
+}
+static void best_grid(int count, Rc area, BOOL favour169, int *cols_out, int *rows_out)
+{
+    double aspect = 16.0 / 9.0;
+    long long best_score = -1;
+    int best_empty = 0, best_bias = 0, bc = 1, br = 1;
+    if (count < 1) { *cols_out = *rows_out = 1; return; }
+    for (int cols = 1; cols <= 8; cols++) {
+        for (int rows = 1; rows <= 6; rows++) {
+            double cw, ch, score;
+            if (cols * rows < count) continue;
+            if ((cols - 1) * rows >= count || cols * (rows - 1) >= count) continue;
+            cw = (double)area.w / cols; ch = (double)area.h / rows;
+            if (favour169) {
+                double a = cw < ch * aspect ? cw : ch * aspect;
+                double b = ch < cw / aspect ? ch : cw / aspect;
+                score = a * b;
+            } else {
+                score = cw * ch * ((cw < ch ? cw : ch) / (cw > ch ? cw : ch));
+            }
+            long long s = llround(score);
+            int empty = -(cols * rows - count), bias = cols - rows;
+            if (best_score < 0 || s > best_score || (s == best_score && (empty > best_empty ||
+                (empty == best_empty && bias > best_bias)))) {
+                best_score = s; best_empty = empty; best_bias = bias; bc = cols; br = rows;
+            }
+        }
+    }
+    if (best_score < 0) { bc = 8; br = 6; }
+    *cols_out = bc; *rows_out = br;
+}
+static int pos_cmp(const void *a, const void *b)
+{
+    const WinInfo *x = a, *y = b;
+    long ky1 = lround((x->rect.y + x->rect.h / 2.0) / 100.0), ky2 = lround((y->rect.y + y->rect.h / 2.0) / 100.0);
+    double kx1 = x->rect.x + x->rect.w / 2.0, kx2 = y->rect.x + y->rect.w / 2.0;
+    if (ky1 != ky2) return ky1 < ky2 ? -1 : 1;
+    return kx1 < kx2 ? -1 : (kx1 > kx2 ? 1 : 0);
+}
+
+/* ================================================================== drawing */
+/* rounded rectangle, anti-aliased by drawing at 4x and scaling down */
+static void ss_rrect(HDC dc, int x, int y, int w, int h, int rad, COLORREF fill, COLORREF line, COLORREF behind)
+{
+    const int k = 4;
+    BITMAPINFO bi = { 0 };
+    void *bits;
+    if (w <= 0 || h <= 0) return;
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w * k;
+    bi.bmiHeader.biHeight = -h * k;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    HDC m = CreateCompatibleDC(dc);
+    HBITMAP b = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!b) { DeleteDC(m); return; }
+    HGDIOBJ ob = SelectObject(m, b);
+    RECT all = { 0, 0, w * k, h * k };
+    HBRUSH bb = CreateSolidBrush(behind);
+    FillRect(m, &all, bb);
+    DeleteObject(bb);
+    HBRUSH fb = CreateSolidBrush(fill);
+    HPEN pn = (line == fill) ? CreatePen(PS_NULL, 0, 0) : CreatePen(PS_INSIDEFRAME, k, line);
+    HGDIOBJ obr = SelectObject(m, fb), opn = SelectObject(m, pn);
+    RoundRect(m, 0, 0, w * k + 1, h * k + 1, rad * 2 * k, rad * 2 * k);
+    SelectObject(m, obr); SelectObject(m, opn);
+    DeleteObject(fb); DeleteObject(pn);
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, NULL);
+    StretchBlt(dc, x, y, w, h, m, 0, 0, w * k, h * k, SRCCOPY);
+    SelectObject(m, ob);
+    DeleteObject(b);
+    DeleteDC(m);
+}
+
+/* same, nine-slice so big shapes stay cheap */
+static void aa_rrect(HDC dc, RECT r, int rad, COLORREF fill, COLORREF line, COLORREF behind)
+{
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    if (rad * 2 > w) rad = w / 2;
+    if (rad * 2 > h) rad = h / 2;
+    int s = 2 * rad + 3, c = rad + 1;
+    if (w < s + 2 || h < s + 2) { ss_rrect(dc, r.left, r.top, w, h, rad, fill, line, behind); return; }
+    HDC m = CreateCompatibleDC(dc);
+    HBITMAP b = CreateCompatibleBitmap(dc, s, s);
+    HGDIOBJ ob = SelectObject(m, b);
+    ss_rrect(m, 0, 0, s, s, rad, fill, line, behind);
+    int L = r.left, Tp = r.top, R = r.right, B = r.bottom;
+    SetStretchBltMode(dc, COLORONCOLOR);
+    BitBlt(dc, L, Tp, c, c, m, 0, 0, SRCCOPY);
+    BitBlt(dc, R - c, Tp, c, c, m, s - c, 0, SRCCOPY);
+    BitBlt(dc, L, B - c, c, c, m, 0, s - c, SRCCOPY);
+    BitBlt(dc, R - c, B - c, c, c, m, s - c, s - c, SRCCOPY);
+    StretchBlt(dc, L + c, Tp, w - 2 * c, c, m, c, 0, 1, c, SRCCOPY);
+    StretchBlt(dc, L + c, B - c, w - 2 * c, c, m, c, s - c, 1, c, SRCCOPY);
+    StretchBlt(dc, L, Tp + c, c, h - 2 * c, m, 0, c, c, 1, SRCCOPY);
+    StretchBlt(dc, R - c, Tp + c, c, h - 2 * c, m, s - c, c, c, 1, SRCCOPY);
+    RECT mid = { L + c, Tp + c, R - c, B - c };
+    HBRUSH fb = CreateSolidBrush(fill);
+    FillRect(dc, &mid, fb);
+    DeleteObject(fb);
+    SelectObject(m, ob);
+    DeleteObject(b);
+    DeleteDC(m);
+}
+
+static void text(HDC dc, const wchar_t *s, RECT r, HFONT f, COLORREF col, UINT fmt)
+{
+    HGDIOBJ of = SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, col);
+    DrawTextW(dc, s, -1, &r, fmt | DT_NOPREFIX);
+    SelectObject(dc, of);
+}
+
+/* ================================================================== theme */
+static BOOL system_dark(void)
+{
+    DWORD v = 1, sz = sizeof v;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &v, &sz) == ERROR_SUCCESS)
+        return v == 0;
+    return FALSE;
+}
+
+static void set_dark_titlebar(HWND h)
+{
+    BOOL on = g_dark;
+    if (!h || !pDwmSetWindowAttribute) return;
+    if (pDwmSetWindowAttribute(h, 20, &on, sizeof on) != S_OK)
+        pDwmSetWindowAttribute(h, 19, &on, sizeof on);
+}
+
+static void theme_controls(HWND win)
+{
+    for (int i = 0; i < NCTL; i++) {
+        Ctl *c = &g_ctl[i];
+        if (!c->hwnd || win_of(c) != win) continue;
+        if (c->kind == K_COMBO || c->kind == K_COMBO_EDIT)
+            SetWindowTheme(c->hwnd, g_dark ? L"DarkMode_CFD" : NULL, NULL);
+        else if (c->kind == K_EDIT)
+            SetWindowTheme(c->hwnd, g_dark ? L"DarkMode_Explorer" : NULL, NULL);
+    }
+    set_dark_titlebar(win);
+    RedrawWindow(win, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+}
+
+static void apply_theme(void)
+{
+    COLORREF a = ACCENTS[g_accent % 6];
+    g_dark = g_theme == 2 || (g_theme == 0 && system_dark());
+    if (g_dark) {
+        T = (Theme){ RGB(0x1B, 0x1C, 0x1F), RGB(0x26, 0x28, 0x2C), RGB(0x36, 0x39, 0x3F), RGB(0xE8, 0xE9, 0xEC),
+                     RGB(0x9C, 0xA1, 0xA9), RGB(0x34, 0x37, 0x3D), RGB(0x40, 0x43, 0x4A), RGB(0x4A, 0x4E, 0x56),
+                     RGB(0x1B, 0x1C, 0x1F), RGB(0x45, 0x49, 0x50), RGB(0x55, 0x59, 0x61), RGB(0x14, 0x15, 0x18),
+                     RGB(0x0B, 0x0B, 0x0D), RGB(0x30, 0x33, 0x39), RGB(0x44, 0x48, 0x4F), 0, 0, 0 };
+    } else {
+        T = (Theme){ RGB(0xF2, 0xF3, 0xF5), RGB(0xFF, 0xFF, 0xFF), RGB(0xDF, 0xE2, 0xE6), RGB(0x1F, 0x23, 0x28),
+                     RGB(0x63, 0x6B, 0x74), RGB(0xF1, 0xF3, 0xF5), RGB(0xE4, 0xE7, 0xEB), RGB(0xD7, 0xDB, 0xE0),
+                     RGB(0xFF, 0xFF, 0xFF), RGB(0xC9, 0xCE, 0xD5), RGB(0xC3, 0xC8, 0xD0), RGB(0xE6, 0xE9, 0xEE),
+                     RGB(0xB8, 0xBE, 0xC7), RGB(0xF7, 0xF8, 0xFA), RGB(0xC9, 0xCE, 0xD5), 0, 0, 0 };
+    }
+    T.accent = a;
+    T.accentHover = g_dark ? mix(a, RGB(255, 255, 255), 0.12) : mix(a, RGB(0, 0, 0), 0.10);
+    T.accentText = RGB(255, 255, 255);
+    if (g_br_bg) DeleteObject(g_br_bg);
+    if (g_br_card) DeleteObject(g_br_card);
+    if (g_br_edit) DeleteObject(g_br_edit);
+    g_br_bg = CreateSolidBrush(T.bg);
+    g_br_card = CreateSolidBrush(T.card);
+    g_br_edit = CreateSolidBrush(T.edit);
+    if (g_main) theme_controls(g_main);
+    if (g_settings) theme_controls(g_settings);
+}
+
+static void make_fonts(void)
+{
+    NONCLIENTMETRICSW ncm = { sizeof ncm };
+    LOGFONTW lf;
+    HFONT *fs[4] = { &g_font, &g_font_bold, &g_font_title, &g_font_small };
+    for (int i = 0; i < 4; i++) if (*fs[i]) { DeleteObject(*fs[i]); *fs[i] = NULL; }
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
+    lf = ncm.lfMessageFont;
+    lstrcpyW(lf.lfFaceName, L"Segoe UI");
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    lf.lfHeight = -MulDiv(9, (int)g_dpi, 72); lf.lfWeight = FW_NORMAL;
+    g_font = CreateFontIndirectW(&lf);
+    lf.lfWeight = FW_SEMIBOLD;
+    g_font_bold = CreateFontIndirectW(&lf);
+    lf.lfHeight = -MulDiv(14, (int)g_dpi, 72);
+    g_font_title = CreateFontIndirectW(&lf);
+    lf.lfHeight = -MulDiv(8, (int)g_dpi, 72); lf.lfWeight = FW_NORMAL;
+    g_font_small = CreateFontIndirectW(&lf);
+    {
+        HDC dc = GetDC(NULL);
+        HGDIOBJ of = SelectObject(dc, g_font);
+        TEXTMETRICW tm;
+        GetTextMetricsW(dc, &tm);
+        g_font_h = tm.tmHeight;
+        SelectObject(dc, of);
+        ReleaseDC(NULL, dc);
+    }
+}
+
+/* ================================================================== settings file */
+static void ini_path(void)
+{
+    wchar_t dir[MAX_PATH];
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, dir))) {
+        lstrcatW(dir, L"\\AppResizer");
+        CreateDirectoryW(dir, NULL);
+        swprintf(g_ini, MAX_PATH, L"%ls\\settings.ini", dir);
+    } else {
+        lstrcpyW(g_ini, L"AppResizer.ini");
+    }
+}
+static int ini_int(const wchar_t *k, int def) { return (int)GetPrivateProfileIntW(L"AppResizer", k, def, g_ini); }
+static void ini_get(const wchar_t *k, const wchar_t *def, wchar_t *out, int cap)
+{ GetPrivateProfileStringW(L"AppResizer", k, def, out, cap, g_ini); }
+static void ini_set(const wchar_t *k, const wchar_t *v) { WritePrivateProfileStringW(L"AppResizer", k, v, g_ini); }
+static void ini_set_int(const wchar_t *k, int v) { wchar_t b[32]; swprintf(b, 32, L"%d", v); ini_set(k, b); }
+
+static void get_text(int id, wchar_t *buf, int cap)
+{
+    buf[0] = 0;
+    if (!ctl(id)) return;
+    GetWindowTextW(ctl(id), buf, cap);
+    int n = lstrlenW(buf);
+    while (n > 0 && (buf[n - 1] == L' ' || buf[n - 1] == L'\t')) buf[--n] = 0;
+    int s = 0;
+    while (buf[s] == L' ') s++;
+    if (s) memmove(buf, buf + s, (n - s + 1) * sizeof(wchar_t));
+}
+static int get_int(int id, int def)
+{
+    wchar_t b[32];
+    get_text(id, b, 32);
+    return b[0] ? _wtoi(b) : def;
+}
+static void set_int(int id, int v) { wchar_t b[32]; swprintf(b, 32, L"%d", v); SetWindowTextW(ctl(id), b); }
+
+static void save_settings(void)
+{
+    wchar_t b[MAX_PATH];
+    get_text(ID_APP, b, MAX_PATH); ini_set(L"app", b);
+    if (g_auto) ini_set(L"grid", L"Auto");
+    else { swprintf(b, 32, L"%dx%d", g_cols, g_rows); ini_set(L"grid", b); }
+    ini_set_int(L"gap", get_int(ID_GAP, 0));
+    ini_set_int(L"screen", (int)SendMessageW(ctl(ID_SCREEN), CB_GETCURSEL, 0, 0));
+    ini_set_int(L"borderless", checked(ID_BORDERLESS));
+    ini_set_int(L"taskbar", checked(ID_TASKBAR));
+    ini_set_int(L"favour169", checked(ID_169));
+    ini_set_int(L"one_borderless", checked(ID_ONE_BORDERLESS));
+    ini_set_int(L"drag_unlock", checked(ID_DRAG_UNLOCK));
+    ini_set_int(L"w", get_int(ID_W, 640));
+    ini_set_int(L"h", get_int(ID_H, 360));
+    ini_set_int(L"theme", g_theme);
+    ini_set_int(L"accent", g_accent);
+    ini_set_int(L"topmost", g_topmost);
+    ini_set_int(L"hotkeys", g_hotkeys);
+    ini_set_int(L"page", g_page);
+}
+
+static void load_settings(void)
+{
+    wchar_t b[MAX_PATH];
+    ini_get(L"app", L"RobloxPlayerBeta.exe", b, MAX_PATH); SetWindowTextW(ctl(ID_APP), b);
+    ini_get(L"grid", L"Auto", b, MAX_PATH);
+    {
+        int c = 0, r = 0;
+        g_auto = TRUE;
+        if (swscanf(b, L"%dx%d", &c, &r) == 2 && c >= 1 && r >= 1 && c <= 8 && r <= 6) { g_auto = FALSE; g_cols = c; g_rows = r; }
+    }
+    ini_get(L"gap", L"0", b, MAX_PATH); SetWindowTextW(ctl(ID_GAP), b);
+    ini_get(L"w", L"640", b, MAX_PATH); SetWindowTextW(ctl(ID_W), b);
+    ini_get(L"h", L"360", b, MAX_PATH); SetWindowTextW(ctl(ID_H), b);
+    SetWindowTextW(ctl(ID_X), L"0");
+    SetWindowTextW(ctl(ID_Y), L"0");
+    set_state(ID_BORDERLESS, ini_int(L"borderless", 0));
+    set_state(ID_TASKBAR, ini_int(L"taskbar", 1));
+    set_state(ID_169, ini_int(L"favour169", 1));
+    set_state(ID_ONE_BORDERLESS, ini_int(L"one_borderless", 0));
+    set_state(ID_DRAG_UNLOCK, ini_int(L"drag_unlock", 0));
+    set_state(ID_AUTO, g_auto);
+}
+
+/* ================================================================== status & preview */
+static void status(const wchar_t *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(g_status, 511, fmt, ap);
+    g_status[511] = 0;
+    va_end(ap);
+    for (int i = 0; i < NCTL; i++) if (g_ctl[i].kind == K_STATUS && g_main) {
+        RECT r = srect(&g_ctl[i]);
+        InvalidateRect(g_main, &r, FALSE);
+    }
+}
+
+static int current_screen(void)
+{
+    int s = ctl(ID_SCREEN) ? (int)SendMessageW(ctl(ID_SCREEN), CB_GETCURSEL, 0, 0) : 0;
+    if (g_nmons == 0) load_monitors();
+    return (s < 0 || s >= g_nmons) ? 0 : s;
+}
+static Rc tile_area(int scr) { return checked(ID_TASKBAR) ? g_mons[scr].work : g_mons[scr].bounds; }
+
+static void normalise_app(wchar_t *app)
+{
+    if (app[0] && !wcschr(app, L'.')) lstrcatW(app, L".exe");
+}
+
+static void recount(void)
+{
+    wchar_t app[MAX_PATH];
+    get_text(ID_APP, app, MAX_PATH);
+    normalise_app(app);
+    g_app_count = 0;
+    for (int i = 0; i < g_ncache; i++) if (app[0] && lstrcmpiW(g_cache[i].proc, app) == 0) g_app_count++;
+}
+
+static void update_preview(void)
+{
+    wchar_t app[MAX_PATH];
+    Rc cells[64];
+    int scr = current_screen(), ac, ar, gap = get_int(ID_GAP, 0);
+    Rc area = tile_area(scr);
+    if (gap < 0) gap = 0;
+    get_text(ID_APP, app, MAX_PATH);
+    normalise_app(app);
+    best_grid(g_app_count > 0 ? g_app_count : 1, area, checked(ID_169), &ac, &ar);
+    if (g_hc > 0) { g_pc = g_hc; g_pr = g_hr; }
+    else if (g_auto) { g_pc = ac; g_pr = ar; }
+    else { g_pc = g_cols; g_pr = g_rows; }
+
+    if (g_auto) swprintf(g_pick_label, 64, L"Auto: %d " TIMES L" %d", ac, ar);
+    else swprintf(g_pick_label, 64, L"%d " TIMES L" %d", g_cols, g_rows);
+
+    int n = cell_rects(area, g_pc, g_pr, gap, cells, 64);
+    int cw = n ? cells[0].w : 0, ch = n ? cells[0].h : 0, total = g_pc * g_pr;
+    if (!n) swprintf(g_caption, 256, L"That gap is too big for %d " TIMES L" %d on this screen.", g_pc, g_pr);
+    else if (g_hc > 0)
+        swprintf(g_caption, 256, L"Click to use %d " TIMES L" %d: each window %d " TIMES L" %d px.", g_pc, g_pr, cw, ch);
+    else if (g_app_count == 0)
+        swprintf(g_caption, 256, L"No %ls windows open yet. Each would be %d " TIMES L" %d px.",
+                 app[0] ? app : L"app", cw, ch);
+    else {
+        int off = swprintf(g_caption, 256, L"%d window%ls of %ls, each %d " TIMES L" %d px.", g_app_count,
+                           g_app_count == 1 ? L"" : L"s", app, cw, ch);
+        if (g_app_count > total)
+            swprintf(g_caption + off, 256 - off, L" %d won't fit: pick a bigger grid.", g_app_count - total);
+    }
+    set_state(ID_AUTO, g_auto);
+    invalidate_ctl(ID_PICKER);
+    invalidate_ctl(ID_PREVIEW);
+    if (g_main) {
+        RECT r = { 0, S(300), S(CLIENT_W[0]), S(342) };
+        InvalidateRect(g_main, &r, FALSE);
+    }
+}
+
+static void draw_picker(HDC dc, RECT r)
+{
+    int cell = S(20), gap = S(3), sc, sr;
+    BOOL hovering = g_hc > 0;
+    COLORREF on;
+    if (hovering) { sc = g_hc; sr = g_hr; on = T.accent; }
+    else if (!g_auto) { sc = g_cols; sr = g_rows; on = T.accent; }
+    else { sc = g_pc; sr = g_pr; on = mix(T.accent, T.card, 0.45); }
+    for (int row = 0; row < 6; row++) {
+        for (int col = 0; col < 8; col++) {
+            RECT c = { r.left + col * (cell + gap), r.top + row * (cell + gap), 0, 0 };
+            c.right = c.left + cell; c.bottom = c.top + cell;
+            BOOL in = col < sc && row < sr;
+            aa_rrect(dc, c, S(4), in ? on : T.cellEmpty, in ? on : T.cellLine, T.card);
+        }
+    }
+}
+
+static void draw_preview(HDC dc, RECT r)
+{
+    int scr = current_screen();
+    Mon *m = &g_mons[scr];
+    Rc area = tile_area(scr), cells[64];
+    int gap = get_int(ID_GAP, 0), rw = r.right - r.left, rh = r.bottom - r.top;
+    double sc = (double)rw / m->bounds.w;
+    if ((double)rh / m->bounds.h < sc) sc = (double)rh / m->bounds.h;
+    int mw = (int)(m->bounds.w * sc), mh = (int)(m->bounds.h * sc);
+    int ox = r.left + (rw - mw) / 2, oy = r.top + (rh - mh) / 2;
+    RECT scr_r = { ox, oy, ox + mw, oy + mh };
+    if (gap < 0) gap = 0;
+    aa_rrect(dc, scr_r, S(6), T.taskbar, T.taskbar, T.card);
+    {   /* desktop = the tiling area; what is left of the screen shows as the taskbar */
+        RECT a = { ox + (int)((area.x - m->bounds.x) * sc), oy + (int)((area.y - m->bounds.y) * sc), 0, 0 };
+        a.right = ox + (int)((area.x + area.w - m->bounds.x) * sc);
+        a.bottom = oy + (int)((area.y + area.h - m->bounds.y) * sc);
+        aa_rrect(dc, a, S(5), T.desk, T.desk, T.taskbar);
+    }
+    int n = cell_rects(area, g_pc, g_pr, gap, cells, 64), in = S(2) > 1 ? S(2) : 1;
+    for (int i = 0; i < n; i++) {
+        RECT c = { ox + (int)((cells[i].x - m->bounds.x) * sc) + in, oy + (int)((cells[i].y - m->bounds.y) * sc) + in, 0, 0 };
+        c.right = ox + (int)((cells[i].x + cells[i].w - m->bounds.x) * sc) - in;
+        c.bottom = oy + (int)((cells[i].y + cells[i].h - m->bounds.y) * sc) - in;
+        BOOL filled = i < g_app_count;
+        aa_rrect(dc, c, S(3), filled ? T.accent : T.cellEmpty, filled ? T.accent : T.cellLine, T.desk);
+        if (c.bottom - c.top >= S(12) && c.right - c.left >= S(14)) {
+            wchar_t num[8];
+            swprintf(num, 8, L"%d", i + 1);
+            text(dc, num, c, g_font_small, filled ? T.accentText : T.sub, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+}
+
+/* ================================================================== painting */
+static void paint_window(HWND hwnd, int win)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    HDC m = CreateCompatibleDC(dc);
+    HBITMAP b = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
+    HGDIOBJ ob = SelectObject(m, b);
+    FillRect(m, &cr, g_br_bg);
+    for (int i = 0; i < NCTL; i++) {
+        Ctl *c = &g_ctl[i];
+        if (c->win != win || !visible(c)) continue;
+        RECT r = srect(c);
+        switch (c->kind) {
+        case K_CARD: aa_rrect(m, r, S(10), T.card, T.border, T.bg); break;
+        case K_HEADER: text(m, c->text, r, g_font_title, T.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE); break;
+        case K_TITLE: text(m, c->text, r, g_font_bold, T.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE); break;
+        case K_TEXT: text(m, c->text, r, g_font, T.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE); break;
+        case K_DYN: text(m, c->text, r, g_font_bold, T.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE); break;
+        case K_SUB: case K_DYNSUB: text(m, c->text, r, g_font_small, T.sub, DT_LEFT | DT_WORDBREAK); break;
+        case K_STATUS: {
+            int dy = r.top + S(2) + g_font_h / 2 - S(4);
+            ss_rrect(m, r.left, dy, S(8), S(8), S(4), T.accent, T.accent, T.bg);
+            r.left += S(16);
+            r.top += S(2);
+            text(m, c->text, r, g_font, T.text, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+            break;
+        }
+        case K_EDIT: {
+            BOOL focus = c->hwnd && GetFocus() == c->hwnd;
+            aa_rrect(m, r, S(6), T.edit, focus ? T.accent : T.editBorder, T.card);
+            break;
+        }
+        case K_PICKER: draw_picker(m, r); break;
+        case K_PREVIEW: draw_preview(m, r); break;
+        }
+    }
+    BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
+           m, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+    SelectObject(m, ob);
+    DeleteObject(b);
+    DeleteDC(m);
+    EndPaint(hwnd, &ps);
+}
+
+static void draw_item(DRAWITEMSTRUCT *d)
+{
+    Ctl *c = find_hwnd(d->hwndItem);
+    if (!c) return;
+    RECT rc = d->rcItem;
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    COLORREF behind = c->oncard ? T.card : T.bg;
+    BOOL down = (d->itemState & ODS_SELECTED) != 0, focus = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
+    HDC m = CreateCompatibleDC(d->hDC);
+    HBITMAP b = CreateCompatibleBitmap(d->hDC, w, h);
+    HGDIOBJ ob = SelectObject(m, b);
+    RECT all = { 0, 0, w, h };
+    HBRUSH bb = CreateSolidBrush(behind);
+    FillRect(m, &all, bb);
+    DeleteObject(bb);
+
+    switch (c->kind) {
+    case K_BTN: case K_PRIMARY: case K_SEG: {
+        BOOL accent = c->kind == K_PRIMARY || (c->kind == K_SEG && c->state);
+        COLORREF fill, line, fg;
+        if (accent) { fill = (c->hover || down) ? T.accentHover : T.accent; line = fill; fg = T.accentText; }
+        else { fill = down ? T.btnDown : (c->hover ? T.btnHover : T.btn); line = T.border; fg = T.text; }
+        aa_rrect(m, all, S(7), fill, line, behind);
+        text(m, c->text, all, accent ? g_font_bold : g_font, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (focus) {
+            RECT f = all;
+            InflateRect(&f, -S(3), -S(3));
+            SetTextColor(m, fg);
+            DrawFocusRect(m, &f);
+        }
+        break;
+    }
+    case K_TOGGLE: {
+        int tw = S(34), th = S(18), ty = (h - th) / 2, k = S(14);
+        RECT tr = { 0, ty, tw, ty + th };
+        COLORREF track = c->state ? (c->hover ? T.accentHover : T.accent) : (c->hover ? mix(T.toggleOff, T.text, 0.15) : T.toggleOff);
+        aa_rrect(m, tr, th / 2, track, track, behind);
+        int kx = c->state ? tw - k - S(2) : S(2);
+        ss_rrect(m, kx, ty + (th - k) / 2, k, k, k / 2, RGB(255, 255, 255), RGB(255, 255, 255), track);
+        RECT lr = { tw + S(10), 0, w, h };
+        text(m, c->text, lr, g_font, T.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (focus) { RECT f = { tw + S(6), 1, w - 1, h - 1 }; SetTextColor(m, T.text); DrawFocusRect(m, &f); }
+        break;
+    }
+    case K_SWATCH: {
+        COLORREF col = ACCENTS[(c->id - ID_ACC0) % 6];
+        if (c->state) {
+            ss_rrect(m, 0, 0, w, h, w / 2, T.text, T.text, behind);
+            ss_rrect(m, S(2), S(2), w - S(4), h - S(4), (w - S(4)) / 2, behind, behind, T.text);
+            ss_rrect(m, S(4), S(4), w - S(8), h - S(8), (w - S(8)) / 2, col, col, behind);
+        } else {
+            int in = c->hover ? S(2) : S(4);
+            ss_rrect(m, in, in, w - 2 * in, h - 2 * in, (w - 2 * in) / 2, col, col, behind);
+        }
+        break;
+    }
+    }
+    BitBlt(d->hDC, rc.left, rc.top, w, h, m, 0, 0, SRCCOPY);
+    SelectObject(m, ob);
+    DeleteObject(b);
+    DeleteDC(m);
+}
+
+/* owner-drawn buttons: hover tracking and BM_GETCHECK/BM_SETCHECK on our own state */
+static LRESULT CALLBACK btn_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref)
+{
+    (void)id; (void)ref;
+    Ctl *c = find_hwnd(h);
+    switch (msg) {
+    case WM_MOUSEMOVE:
+        if (c && !c->hover) {
+            TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, h, 0 };
+            c->hover = 1;
+            TrackMouseEvent(&t);
+            InvalidateRect(h, NULL, FALSE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (c) { c->hover = 0; InvalidateRect(h, NULL, FALSE); }
+        break;
+    case WM_ERASEBKGND:
+        return 1;
+    case BM_GETCHECK:
+        return c ? c->state : 0;
+    case BM_SETCHECK:
+        if (c) { c->state = (int)wp; InvalidateRect(h, NULL, FALSE); }
+        return 0;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(h, btn_proc, 1);
+        break;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+static void create_controls(HWND hwnd, int win)
+{
+    for (int i = 0; i < NCTL; i++) {
+        Ctl *c = &g_ctl[i];
+        DWORD st = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+        if (c->win != win) continue;
+        c->hwnd = NULL;
+        c->hover = 0;
+        switch (c->kind) {
+        case K_COMBO:
+            c->hwnd = CreateWindowExW(0, WC_COMBOBOXW, L"", st | WS_VSCROLL | CBS_DROPDOWNLIST,
+                                      0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)c->id, g_inst, NULL);
+            break;
+        case K_COMBO_EDIT:
+            c->hwnd = CreateWindowExW(0, WC_COMBOBOXW, L"", st | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL,
+                                      0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)c->id, g_inst, NULL);
+            break;
+        case K_EDIT: {
+            DWORD es = ES_AUTOHSCROLL | ((c->id == ID_X || c->id == ID_Y) ? 0 : ES_NUMBER);
+            c->hwnd = CreateWindowExW(0, L"EDIT", L"", st | es, 0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)c->id, g_inst, NULL);
+            break;
+        }
+        case K_BTN: case K_PRIMARY: case K_SEG: case K_TOGGLE: case K_SWATCH:
+            c->hwnd = CreateWindowExW(0, L"BUTTON", c->text, st | BS_OWNERDRAW,
+                                      0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)c->id, g_inst, NULL);
+            SetWindowSubclass(c->hwnd, btn_proc, 1, 0);
+            break;
+        }
+    }
+}
+
+static void layout(HWND hwnd, int win)
+{
+    for (int i = 0; i < NCTL; i++) {
+        Ctl *c = &g_ctl[i];
+        if (c->win != win || !c->hwnd) continue;
+        RECT r = srect(c);
+        if (c->kind == K_EDIT) {
+            int eh = g_font_h + 2;
+            MoveWindow(c->hwnd, r.left + S(8), r.top + (r.bottom - r.top - eh) / 2, r.right - r.left - S(16), eh, FALSE);
+        } else {
+            MoveWindow(c->hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
+        }
+        SendMessageW(c->hwnd, WM_SETFONT, (WPARAM)g_font, FALSE);
+        if (c->kind == K_COMBO || c->kind == K_COMBO_EDIT) {
+            SendMessageW(c->hwnd, CB_SETITEMHEIGHT, (WPARAM)-1, S(20));
+            SendMessageW(c->hwnd, CB_SETITEMHEIGHT, 0, g_font_h + S(4));
+        }
+        if (win == 0) ShowWindow(c->hwnd, visible(c) ? SW_SHOW : SW_HIDE);
+    }
+    InvalidateRect(hwnd, NULL, TRUE);
+}
+
+static void fit_window_to_client(HWND hwnd, int win)
+{
+    RECT r = { 0, 0, S(CLIENT_W[win]), S(CLIENT_H[win]) };
+    DWORD st = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE), ex = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    typedef BOOL (WINAPI *Adj_t)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    Adj_t adj = (Adj_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi");
+    if (adj) adj(&r, st, FALSE, ex, g_dpi); else AdjustWindowRectEx(&r, st, FALSE, ex);
+    SetWindowPos(hwnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void set_page(int p)
+{
+    g_page = p;
+    set_state(ID_NAV_GRID, p == P_GRID);
+    set_state(ID_NAV_RESIZE, p == P_RESIZE);
+    for (int i = 0; i < NCTL; i++) {
+        Ctl *c = &g_ctl[i];
+        if (c->win == 0 && c->hwnd) ShowWindow(c->hwnd, visible(c) ? SW_SHOW : SW_HIDE);
+    }
+    InvalidateRect(g_main, NULL, FALSE);
+}
+
+/* ================================================================== lists */
+static void refresh_screens(void)
+{
+    HWND cb = ctl(ID_SCREEN);
+    int sel = (int)SendMessageW(cb, CB_GETCURSEL, 0, 0);
+    if (sel < 0) sel = ini_int(L"screen", 0);
+    load_monitors();
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < g_nmons; i++) {
+        wchar_t b[64];
+        swprintf(b, 64, L"%d:  %d " TIMES L" %d%ls", i + 1, g_mons[i].bounds.w, g_mons[i].bounds.h,
+                 g_mons[i].primary ? L"  (main)" : L"");
+        SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)b);
+    }
+    if (sel >= g_nmons || sel < 0) sel = 0;
+    SendMessageW(cb, CB_SETCURSEL, sel, 0);
+}
+
+static void refresh_apps(BOOL report)
+{
+    HWND cb = ctl(ID_APP);
+    wchar_t cur[MAX_PATH], names[64][MAX_PATH];
+    int counts[64], nn = 0;
+    g_ncache = list_windows(g_cache, MAX_WINS);
+    get_text(ID_APP, cur, MAX_PATH);
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < g_ncache; i++) {
+        int j;
+        if (!g_cache[i].proc[0]) continue;
+        for (j = 0; j < nn && lstrcmpiW(names[j], g_cache[i].proc); j++) {}
+        if (j == nn) { if (nn == 64) continue; lstrcpyW(names[nn], g_cache[i].proc); counts[nn++] = 0; }
+        counts[j]++;
+    }
+    for (int k = 0; k < nn; k++) {
+        int best = -1;
+        for (int j = 0; j < nn; j++) if (counts[j] > 0 && (best < 0 || counts[j] > counts[best])) best = j;
+        if (best < 0) break;
+        SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)names[best]);
+        counts[best] = 0;
+    }
+    SetWindowTextW(cb, cur);
+    recount();
+    update_preview();
+    if (report) {
+        if (cur[0]) status(L"%d window%ls of %ls open.", g_app_count, g_app_count == 1 ? L"" : L"s", cur);
+        else status(L"Pick an app, then a grid.");
+    }
+}
+
+static void refresh_windows(HWND select)
+{
+    HWND cb = ctl(ID_WIN);
+    int sel = (int)SendMessageW(cb, CB_GETCURSEL, 0, 0);
+    HWND keep = select ? select : (sel >= 0 && sel < g_nwins ? g_wins[sel].hwnd : NULL);
+    g_nwins = list_windows(g_wins, MAX_WINS);
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    sel = -1;
+    for (int i = 0; i < g_nwins; i++) {
+        wchar_t b[400];
+        swprintf(b, 400, L"%ls  -  %ls", g_wins[i].proc[0] ? g_wins[i].proc : L"?", g_wins[i].title);
+        SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)b);
+        if (g_wins[i].hwnd == keep) sel = i;
+    }
+    if (sel >= 0) SendMessageW(cb, CB_SETCURSEL, sel, 0);
+}
+
+static HWND selected_window(void)
+{
+    int sel = (int)SendMessageW(ctl(ID_WIN), CB_GETCURSEL, 0, 0);
+    return (sel < 0 || sel >= g_nwins) ? NULL : g_wins[sel].hwnd;
+}
+
+static void fill_from_window(HWND h)
+{
+    Rc r;
+    if (!h) return;
+    if (!get_frame_rect(h, &r) && !get_rect(h, &r)) return;
+    set_int(ID_W, r.w); set_int(ID_H, r.h); set_int(ID_X, r.x); set_int(ID_Y, r.y);
+}
+
+/* ================================================================== actions */
+static BOOL center_in(Rc r, Rc a)
+{
+    double cx = r.x + r.w / 2.0, cy = r.y + r.h / 2.0;
+    return cx >= a.x && cx < a.x + a.w && cy >= a.y && cy < a.y + a.h;
+}
+
+static void do_tile(BOOL only_app)
+{
+    wchar_t app[MAX_PATH];
+    int n, m = 0, cols, rows, gap, scr, done = 0, failed = 0, ncell;
+    const wchar_t *first_note = NULL;
+    static Rc cells[64];
+    BOOL borderless = checked(ID_BORDERLESS);
+
+    save_settings();
+    get_text(ID_APP, app, MAX_PATH);
+    normalise_app(app);
+    gap = get_int(ID_GAP, 0);
+    if (gap < 0) gap = 0;
+    load_monitors();
+    scr = current_screen();
+    Rc area = tile_area(scr);
+    if (only_app && !app[0]) { status(L"Type or pick an app first, e.g. RobloxPlayerBeta.exe."); return; }
+
+    n = list_windows(g_tmp, MAX_WINS);
+    for (int i = 0; i < n; i++) {
+        BOOL keep = only_app ? lstrcmpiW(g_tmp[i].proc, app) == 0 : center_in(g_tmp[i].rect, g_mons[scr].bounds);
+        if (keep) g_tmp[m++] = g_tmp[i];
+    }
+    if (m == 0) {
+        if (only_app) status(L"No windows of %ls are open.", app);
+        else status(L"No app windows on screen %d.", scr + 1);
+        return;
+    }
+    if (g_auto) best_grid(m, area, checked(ID_169), &cols, &rows);
+    else { cols = g_cols; rows = g_rows; }
+    ncell = cell_rects(area, cols, rows, gap, cells, 64);
+    if (ncell == 0) { status(L"That gap is too big for a %d " TIMES L" %d grid on this screen.", cols, rows); return; }
+    qsort(g_tmp, m, sizeof(WinInfo), pos_cmp);
+    for (int i = 0; i < m && i < ncell; i++) {
+        const wchar_t *note;
+        if (force_resize(g_tmp[i].hwnd, cells[i].x, cells[i].y, cells[i].w, cells[i].h, borderless, TRUE, 0, &note)) done++;
+        else { failed++; if (!first_note) first_note = note; }
+    }
+    {
+        wchar_t msg[512];
+        int left = m > ncell ? m - ncell : 0;
+        int off = swprintf(msg, 512, L"Tiled %d window%ls in %d " TIMES L" %d (%d " TIMES L" %d each).", done + failed,
+                           done + failed == 1 ? L"" : L"s", cols, rows, cells[0].w, cells[0].h);
+        if (failed) off += swprintf(msg + off, 512 - off, L" %d didn't fit their cell: %ls.", failed,
+                                    first_note && first_note[0] ? first_note : L"size refused");
+        if (left) swprintf(msg + off, 512 - off, L" %d didn't fit; pick a bigger grid.", left);
+        status(L"%ls", msg);
+    }
+    if (only_app) refresh_apps(FALSE);
+}
+
+static void do_borders_back(void)
+{
+    wchar_t app[MAX_PATH];
+    int n, c = 0;
+    get_text(ID_APP, app, MAX_PATH);
+    normalise_app(app);
+    if (!app[0]) { status(L"Pick an app first."); return; }
+    n = list_windows(g_tmp, MAX_WINS);
+    for (int i = 0; i < n; i++)
+        if (lstrcmpiW(g_tmp[i].proc, app) == 0) { set_borderless(g_tmp[i].hwnd, FALSE); c++; }
+    status(L"Gave title bars and borders back to %d window%ls of %ls.", c, c == 1 ? L"" : L"s", app);
+}
+
+static void do_apply(void)
+{
+    HWND h = selected_window();
+    const wchar_t *note;
+    int w = get_int(ID_W, 0), hh = get_int(ID_H, 0), x = get_int(ID_X, 0), y = get_int(ID_Y, 0);
+    Rc r = { 0 };
+    save_settings();
+    if (!h || !IsWindow(h)) { status(L"Pick a window first (or press Ctrl+Alt+P over it)."); return; }
+    if (w < 1 || hh < 1) { status(L"Width and height must be at least 1."); return; }
+    BOOL ok = force_resize(h, x, y, w, hh, checked(ID_ONE_BORDERLESS), TRUE, 120, &note);
+    if (!get_frame_rect(h, &r)) get_rect(h, &r);
+    if (ok) status(L"Done: the window is now %d " TIMES L" %d at %d, %d.", r.w, r.h, r.x, r.y);
+    else status(L"Asked for %d " TIMES L" %d, got %d " TIMES L" %d: %ls.", w, hh, r.w, r.h, note[0] ? note : L"size refused");
+}
+
+static HWND window_under_cursor(void)
+{
+    POINT pt;
+    GetCursorPos(&pt);
+    HWND h = WindowFromPoint(pt);
+    return h ? GetAncestor(h, GA_ROOT) : NULL;
+}
+static BOOL is_ours_or_shell(HWND h)
+{
+    return !h || h == g_main || h == g_settings || h == GetDesktopWindow() || h == GetShellWindow();
+}
+
+static void do_pick(void)
+{
+    HWND h = window_under_cursor();
+    wchar_t t[256];
+    if (is_ours_or_shell(h)) { status(L"Point the mouse at a window, then press Ctrl+Alt+P."); return; }
+    set_page(P_RESIZE);
+    refresh_windows(h);
+    fill_from_window(h);
+    GetWindowTextW(h, t, 256);
+    status(L"Picked \"%ls\". Set a size and press Apply size.", t[0] ? t : L"(untitled)");
+}
+
+static void do_scale(double f)
+{
+    HWND h = window_under_cursor();
+    Rc r;
+    const wchar_t *note;
+    if (is_ours_or_shell(h)) return;
+    if (!get_frame_rect(h, &r) && !get_rect(h, &r)) return;
+    int nw = (int)lround(r.w * f), nh = (int)lround(r.h * f);
+    if (nw < 50) nw = 50;
+    if (nh < 30) nh = 30;
+    force_resize(h, r.x, r.y, nw, nh, FALSE, TRUE, 0, &note);
+    if (!get_frame_rect(h, &r)) get_rect(h, &r);
+    status(L"Window under the mouse is now %d " TIMES L" %d%ls%ls.", r.w, r.h, note[0] ? L": " : L"", note);
+}
+
+/* ================================================================== drag unlock */
+static void drag_apply(void)
+{
+    POINT p;
+    RECT d, now;
+    const int MINW = 24, MINH = 16;
+    if (!g_drag.active || !IsWindow(g_drag.h)) return;
+    GetCursorPos(&p);
+    int dx = p.x - g_drag.p0.x, dy = p.y - g_drag.p0.y, ht = g_drag.ht;
+    d = g_drag.r0;
+    if (ht == HTLEFT || ht == HTTOPLEFT || ht == HTBOTTOMLEFT) {
+        d.left = g_drag.r0.left + dx;
+        if (d.left > d.right - MINW) d.left = d.right - MINW;
+    }
+    if (ht == HTRIGHT || ht == HTTOPRIGHT || ht == HTBOTTOMRIGHT) {
+        d.right = g_drag.r0.right + dx;
+        if (d.right < d.left + MINW) d.right = d.left + MINW;
+    }
+    if (ht == HTTOP || ht == HTTOPLEFT || ht == HTTOPRIGHT) {
+        d.top = g_drag.r0.top + dy;
+        if (d.top > d.bottom - MINH) d.top = d.bottom - MINH;
+    }
+    if (ht == HTBOTTOM || ht == HTBOTTOMLEFT || ht == HTBOTTOMRIGHT) {
+        d.bottom = g_drag.r0.bottom + dy;
+        if (d.bottom < d.top + MINH) d.bottom = d.top + MINH;
+    }
+    g_drag.last = d;
+    g_drag.have_last = TRUE;
+    if (!GetWindowRect(g_drag.h, &now)) return;
+    if (abs(now.left - d.left) <= 1 && abs(now.top - d.top) <= 1 &&
+        abs(now.right - d.right) <= 1 && abs(now.bottom - d.bottom) <= 1) return;
+    /* Windows clamped the drag: put the window where the mouse says, skipping the min-size check */
+    SetWindowPos(g_drag.h, NULL, d.left, d.top, d.right - d.left, d.bottom - d.top,
+                 BASE_FLAGS | SWP_NOSENDCHANGING);
+}
+
+static void CALLBACK win_event(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD thr, DWORD t)
+{
+    (void)hk; (void)child; (void)thr; (void)t;
+    if (obj != OBJID_WINDOW || !h || is_ours_or_shell(h)) return;
+    if (ev == EVENT_SYSTEM_MOVESIZESTART) {
+        POINT p;
+        DWORD_PTR res = 0;
+        GetCursorPos(&p);
+        g_drag.active = FALSE;
+        if (!SendMessageTimeoutW(h, WM_NCHITTEST, 0, MAKELPARAM((WORD)p.x, (WORD)p.y), SMTO_ABORTIFHUNG, 100, &res))
+            return;
+        int ht = (int)(LRESULT)res;
+        if (ht < HTLEFT || ht > HTBOTTOMRIGHT) return;   /* a move, not a resize */
+        GetWindowRect(h, &g_drag.r0);
+        g_drag.p0 = p;
+        g_drag.h = h;
+        g_drag.ht = ht;
+        g_drag.active = TRUE;
+        g_drag.have_last = FALSE;
+        SetTimer(g_main, TIMER_DRAG, 15, NULL);
+    } else if (ev == EVENT_SYSTEM_MOVESIZEEND && g_drag.active && h == g_drag.h) {
+        KillTimer(g_main, TIMER_DRAG);
+        drag_apply();
+        g_drag.active = FALSE;
+        SetTimer(g_main, TIMER_DRAG_FINAL, 80, NULL);   /* once more, after the app's WM_EXITSIZEMOVE */
+    }
+}
+
+static void set_drag_unlock(BOOL on)
+{
+    if (on && !g_hook) {
+        g_hook = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, NULL, win_event, 0, 0,
+                                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    } else if (!on && g_hook) {
+        UnhookWinEvent(g_hook);
+        g_hook = NULL;
+        KillTimer(g_main, TIMER_DRAG);
+        g_drag.active = FALSE;
+    }
+}
+
+/* ================================================================== hotkeys, startup */
+static void register_hotkeys(void)
+{
+    wchar_t missing[128] = L"";
+    UINT mods = MOD_CONTROL | MOD_ALT | 0x4000 /*MOD_NOREPEAT*/;
+    for (int i = HK_TILE; i <= HK_GROW; i++) UnregisterHotKey(g_main, i);
+    if (!g_hotkeys) return;
+    if (!RegisterHotKey(g_main, HK_TILE, mods, 'T')) lstrcatW(missing, L" Ctrl+Alt+T");
+    if (!RegisterHotKey(g_main, HK_PICK, mods, 'P')) lstrcatW(missing, L" Ctrl+Alt+P");
+    if (!RegisterHotKey(g_main, HK_SHRINK, MOD_CONTROL | MOD_ALT, VK_DOWN)) lstrcatW(missing, L" Ctrl+Alt+Down");
+    if (!RegisterHotKey(g_main, HK_GROW, MOD_CONTROL | MOD_ALT, VK_UP)) lstrcatW(missing, L" Ctrl+Alt+Up");
+    if (missing[0]) status(L"Another app already uses%ls. The buttons still work.", missing);
+}
+
+static BOOL startup_enabled(void)
+{
+    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"AppResizer", RRF_RT_REG_SZ, NULL, NULL, NULL) == ERROR_SUCCESS;
+}
+static void set_startup(BOOL on)
+{
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
+    if (on) {
+        wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --minimized", exe);
+        RegSetValueExW(k, L"AppResizer", 0, REG_SZ, (const BYTE *)cmd, (DWORD)((lstrlenW(cmd) + 1) * sizeof(wchar_t)));
+    } else {
+        RegDeleteValueW(k, L"AppResizer");
+    }
+    RegCloseKey(k);
+}
+
+static void apply_topmost(void)
+{
+    SetWindowPos(g_main, g_topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+static void sync_settings_states(void)
+{
+    set_state(ID_TH_SYS, g_theme == 0);
+    set_state(ID_TH_LIGHT, g_theme == 1);
+    set_state(ID_TH_DARK, g_theme == 2);
+    for (int i = 0; i < 6; i++) set_state(ID_ACC0 + i, g_accent == i);
+    set_state(ID_TOPMOST, g_topmost);
+    set_state(ID_STARTUP, startup_enabled());
+    set_state(ID_HOTKEYS, g_hotkeys);
+    set_state(ID_UPD_AUTO, ini_int(L"check_updates", 1));
+}
+
+static void open_settings(void)
+{
+    if (g_settings) { SetForegroundWindow(g_settings); return; }
+    RECT mr;
+    GetWindowRect(g_main, &mr);
+    g_settings = CreateWindowExW(0, L"AppResizerSettings", L"App Resizer settings",
+                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+                                 mr.left + S(80), mr.top + S(60), 300, 300, g_main, NULL, g_inst, NULL);
+    if (g_settings) { ShowWindow(g_settings, SW_SHOW); }
+}
+
+/* ================================================================== auto-update
+ * One HTTPS request to the GitHub Releases API, on launch (if enabled) or when asked.
+ * Never polls. A newer AppResizer.exe is downloaded next to the running one, its SHA-256 is
+ * checked against the digest GitHub publishes, then the files are swapped (a running .exe can be
+ * renamed) and the new version is started. */
+typedef struct {
+    BOOL manual, ok, newer;
+    char tag[32], digest[96], err[160];
+    wchar_t url[1024];
+} UpdateInfo;
+
+static char *http_get(const wchar_t *url, DWORD *out_len, char *err, int errcap)
+{
+    URL_COMPONENTS uc = { sizeof uc };
+    wchar_t host[256], path[2048], extra[1024];
+    HINTERNET s = NULL, c = NULL, r = NULL;
+    char *buf = NULL;
+    DWORD len = 0, cap = 0, code = 0, sz = sizeof code;
+    uc.lpszHostName = host; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 1024;
+    *out_len = 0;
+    if (!WinHttpCrackUrl(url, 0, 0, &uc)) { snprintf(err, errcap, "bad address"); return NULL; }
+    if (lstrlenW(path) + lstrlenW(extra) < 2048) lstrcatW(path, extra);
+    s = WinHttpOpen(L"AppResizer-Updater/" APP_VERSION, 4 /*WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY*/, NULL, NULL, 0);
+    if (!s) s = WinHttpOpen(L"AppResizer-Updater/" APP_VERSION, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    if (!s) { snprintf(err, errcap, "no internet access (%lu)", GetLastError()); return NULL; }
+    {
+        DWORD prot = 0x00000A00; /* TLS 1.1 + 1.2, needed on Windows 7 */
+        WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof prot);
+    }
+    WinHttpSetTimeouts(s, 10000, 10000, 15000, 30000);
+    c = WinHttpConnect(s, host, uc.nPort, 0);
+    if (c) r = WinHttpOpenRequest(c, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                  uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+    if (!r || !WinHttpSendRequest(r, L"Accept: application/vnd.github+json, application/octet-stream\r\n",
+                                  (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
+        || !WinHttpReceiveResponse(r, NULL)) {
+        snprintf(err, errcap, "couldn't reach GitHub (error %lu)", GetLastError());
+        goto done;
+    }
+    WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                        &code, &sz, WINHTTP_NO_HEADER_INDEX);
+    if (code != 200) {
+        snprintf(err, errcap, code == 404 ? "no release found (HTTP 404)" : "GitHub answered HTTP %lu", code);
+        goto done;
+    }
+    for (;;) {
+        DWORD avail = 0, got = 0;
+        if (!WinHttpQueryDataAvailable(r, &avail)) { snprintf(err, errcap, "download interrupted"); free(buf); buf = NULL; goto done; }
+        if (avail == 0) break;
+        if (len + avail + 1 > cap) {
+            cap = (len + avail + 1) * 2;
+            if (cap > 64u * 1024 * 1024) { snprintf(err, errcap, "download too large"); free(buf); buf = NULL; goto done; }
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); buf = NULL; snprintf(err, errcap, "out of memory"); goto done; }
+            buf = nb;
+        }
+        if (!WinHttpReadData(r, buf + len, avail, &got)) { snprintf(err, errcap, "download interrupted"); free(buf); buf = NULL; goto done; }
+        len += got;
+    }
+    if (!buf) { buf = malloc(1); if (!buf) goto done; }
+    buf[len] = 0;
+    *out_len = len;
+done:
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    return buf;
+}
+
+/* "key": "value" -> value; returns pointer after it, or NULL */
+static const char *json_str(const char *from, const char *limit, const char *key, char *out, int cap)
+{
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(from, pat);
+    if (!p || (limit && p > limit)) return NULL;
+    p += strlen(pat);
+    while (*p == ' ' || *p == ':' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return NULL;
+    p++;
+    int n = 0;
+    while (*p && *p != '"' && n < cap - 1) {
+        if (*p == '\\' && p[1]) p++;
+        out[n++] = *p++;
+    }
+    out[n] = 0;
+    return p;
+}
+
+static void parse_ver(const char *s, int v[3])
+{
+    v[0] = v[1] = v[2] = 0;
+    while (*s && (*s < '0' || *s > '9')) s++;
+    sscanf(s, "%d.%d.%d", &v[0], &v[1], &v[2]);
+}
+static BOOL is_newer(const char *tag)
+{
+    int a[3], b[3];
+    parse_ver(tag, a);
+    parse_ver(APP_VERSION_A, b);
+    for (int i = 0; i < 3; i++) if (a[i] != b[i]) return a[i] > b[i];
+    return FALSE;
+}
+
+static DWORD WINAPI check_thread(LPVOID manual)
+{
+    UpdateInfo *u = calloc(1, sizeof *u);
+    DWORD len;
+    if (!u) return 0;
+    u->manual = manual != NULL;
+    char *json = http_get(UPDATE_API, &len, u->err, sizeof u->err);
+    if (json) {
+        char name[128], url[1024];
+        if (!json_str(json, NULL, "tag_name", u->tag, sizeof u->tag)) {
+            snprintf(u->err, sizeof u->err, "unexpected answer from GitHub");
+        } else {
+            u->ok = TRUE;
+            u->newer = is_newer(u->tag);
+            /* find the AppResizer.exe asset, then its digest and download URL */
+            const char *p = json;
+            while ((p = json_str(p, NULL, "name", name, sizeof name))) {
+                if (_stricmp(name, "AppResizer.exe") == 0) {
+                    const char *end = strstr(p, "\"browser_download_url\"");
+                    if (json_str(p, NULL, "browser_download_url", url, sizeof url)) {
+                        MultiByteToWideChar(CP_UTF8, 0, url, -1, u->url, 1024);
+                        json_str(p, end, "digest", u->digest, sizeof u->digest);
+                    }
+                    break;
+                }
+            }
+            if (u->newer && !u->url[0]) { u->newer = FALSE; snprintf(u->err, sizeof u->err, "the new release has no AppResizer.exe yet"); u->ok = FALSE; }
+        }
+        free(json);
+    }
+    if (!PostMessageW(g_main, WM_APP_UPDATE, 0, (LPARAM)u)) free(u);
+    return 0;
+}
+
+static BOOL sha256_hex(const char *data, DWORD len, char out[65])
+{
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE h = NULL;
+    UCHAR dig[32];
+    BOOL ok = FALSE;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0) return FALSE;
+    if (BCryptCreateHash(alg, &h, NULL, 0, NULL, 0, 0) == 0 &&
+        BCryptHashData(h, (PUCHAR)data, len, 0) == 0 &&
+        BCryptFinishHash(h, dig, 32, 0) == 0) {
+        for (int i = 0; i < 32; i++) sprintf(out + i * 2, "%02x", dig[i]);
+        ok = TRUE;
+    }
+    if (h) BCryptDestroyHash(h);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+static DWORD WINAPI download_thread(LPVOID p)
+{
+    UpdateInfo *u = p;
+    DWORD len;
+    u->ok = FALSE;
+    char *bin = http_get(u->url, &len, u->err, sizeof u->err);
+    if (bin) {
+        char hex[65];
+        if (len < 20000 || bin[0] != 'M' || bin[1] != 'Z') {
+            snprintf(u->err, sizeof u->err, "the download is not a Windows program");
+        } else if (u->digest[0] && _strnicmp(u->digest, "sha256:", 7) == 0 &&
+                   (!sha256_hex(bin, len, hex) || _stricmp(hex, u->digest + 7) != 0)) {
+            snprintf(u->err, sizeof u->err, "the download is damaged (checksum mismatch)");
+        } else {
+            wchar_t tmp[MAX_PATH + 8];
+            swprintf(tmp, MAX_PATH + 8, L"%ls.new", g_exe);
+            HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            DWORD wr = 0;
+            if (f == INVALID_HANDLE_VALUE) {
+                snprintf(u->err, sizeof u->err, "can't write next to AppResizer.exe (move it to a folder you own, e.g. Desktop)");
+            } else {
+                BOOL w = WriteFile(f, bin, len, &wr, NULL) && wr == len;
+                CloseHandle(f);
+                if (w) u->ok = TRUE;
+                else { DeleteFileW(tmp); snprintf(u->err, sizeof u->err, "disk write failed"); }
+            }
+        }
+        free(bin);
+    }
+    if (!PostMessageW(g_main, WM_APP_DOWNLOADED, 0, (LPARAM)u)) free(u);
+    return 0;
+}
+
+static void upd_status(const wchar_t *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(g_upd_status, 159, fmt, ap);
+    g_upd_status[159] = 0;
+    va_end(ap);
+    if (g_settings) InvalidateRect(g_settings, NULL, FALSE);
+}
+
+static void start_update_check(BOOL manual)
+{
+    if (g_updating) return;
+    g_updating = TRUE;
+    upd_status(L"Checking GitHub for a newer version...");
+    HANDLE t = CreateThread(NULL, 0, check_thread, manual ? (LPVOID)1 : NULL, 0, NULL);
+    if (t) CloseHandle(t); else g_updating = FALSE;
+}
+
+static void on_update_info(UpdateInfo *u)
+{
+    wchar_t tag[32];
+    MultiByteToWideChar(CP_UTF8, 0, u->tag, -1, tag, 32);
+    g_updating = FALSE;
+    if (!u->ok) {
+        wchar_t e[160];
+        MultiByteToWideChar(CP_UTF8, 0, u->err, -1, e, 160);
+        upd_status(L"Couldn't check for updates: %ls.", e);
+        if (u->manual) status(L"Couldn't check for updates: %ls.", e);
+        free(u);
+        return;
+    }
+    if (!u->newer) {
+        upd_status(L"You have the latest version (%ls).", APP_VERSION);
+        if (u->manual) status(L"App Resizer is up to date (version %ls).", APP_VERSION);
+        free(u);
+        return;
+    }
+    {
+        wchar_t skipped[32];
+        ini_get(L"skip_version", L"", skipped, 32);
+        upd_status(L"Version %ls is available.", tag);
+        if (!u->manual && lstrcmpiW(skipped, tag) == 0) {
+            status(L"Version %ls is available: Settings > Check now to install it.", tag);
+            free(u);
+            return;
+        }
+    }
+    wchar_t q[256];
+    swprintf(q, 256, L"App Resizer %ls is available (you have %ls).\n\nUpdate now? It downloads from GitHub and restarts App Resizer in a few seconds.",
+             tag, APP_VERSION);
+    if (MessageBoxW(g_settings ? g_settings : g_main, q, L"Update available", MB_YESNO | MB_ICONINFORMATION) != IDYES) {
+        ini_set(L"skip_version", tag);
+        status(L"Update skipped. Settings > Check now installs it later.");
+        free(u);
+        return;
+    }
+    g_updating = TRUE;
+    status(L"Downloading App Resizer %ls...", tag);
+    upd_status(L"Downloading %ls...", tag);
+    HANDLE t = CreateThread(NULL, 0, download_thread, u, 0, NULL);
+    if (t) CloseHandle(t); else { g_updating = FALSE; free(u); }
+}
+
+static void on_downloaded(UpdateInfo *u)
+{
+    wchar_t tmp[MAX_PATH + 8], old[MAX_PATH + 8], tag[32];
+    g_updating = FALSE;
+    MultiByteToWideChar(CP_UTF8, 0, u->tag, -1, tag, 32);
+    if (!u->ok) {
+        wchar_t e[160];
+        MultiByteToWideChar(CP_UTF8, 0, u->err, -1, e, 160);
+        status(L"Update failed: %ls.", e);
+        upd_status(L"Update failed: %ls.", e);
+        free(u);
+        return;
+    }
+    swprintf(tmp, MAX_PATH + 8, L"%ls.new", g_exe);
+    swprintf(old, MAX_PATH + 8, L"%ls.old", g_exe);
+    DeleteFileW(old);
+    if (!MoveFileExW(g_exe, old, MOVEFILE_REPLACE_EXISTING)) {
+        status(L"Update failed: couldn't replace AppResizer.exe (error %lu).", GetLastError());
+        DeleteFileW(tmp);
+        free(u);
+        return;
+    }
+    if (!MoveFileExW(tmp, g_exe, MOVEFILE_REPLACE_EXISTING)) {
+        MoveFileExW(old, g_exe, MOVEFILE_REPLACE_EXISTING);
+        status(L"Update failed: couldn't put the new version in place (error %lu).", GetLastError());
+        free(u);
+        return;
+    }
+    ini_set(L"skip_version", L"");
+    free(u);
+    g_relaunch = TRUE;
+    if (g_settings) DestroyWindow(g_settings);
+    SendMessageW(g_main, WM_CLOSE, 0, 0);
+}
+
+/* ================================================================== commands */
+static void on_command(int id, int code)
+{
+    Ctl *c = find_id(id);
+    if (c && (c->kind == K_TOGGLE) && (code == BN_CLICKED || code == BN_DOUBLECLICKED)) set_state(id, !c->state);
+    if (c && (c->kind >= K_BTN && c->kind <= K_SWATCH) && code != BN_CLICKED && code != BN_DOUBLECLICKED) return;
+
+    switch (id) {
+    case ID_NAV_GRID: set_page(P_GRID); save_settings(); break;
+    case ID_NAV_RESIZE: set_page(P_RESIZE); save_settings(); break;
+    case ID_SETTINGS_BTN: open_settings(); break;
+
+    case ID_APP_REFRESH: refresh_screens(); refresh_apps(TRUE); break;
+    case ID_APP:
+        if (code == CBN_DROPDOWN) refresh_apps(FALSE);
+        else if (code == CBN_SELCHANGE) {
+            int i = (int)SendMessageW(ctl(ID_APP), CB_GETCURSEL, 0, 0);
+            wchar_t b[MAX_PATH];
+            if (i >= 0) { SendMessageW(ctl(ID_APP), CB_GETLBTEXT, i, (LPARAM)b); SetWindowTextW(ctl(ID_APP), b); }
+            recount(); update_preview(); save_settings();
+        } else if (code == CBN_EDITCHANGE) { recount(); update_preview(); }
+        break;
+    case ID_SCREEN: if (code == CBN_SELCHANGE) { update_preview(); save_settings(); } break;
+    case ID_GAP: case ID_W: case ID_H: case ID_X: case ID_Y:
+        if (code == EN_SETFOCUS || code == EN_KILLFOCUS) invalidate_ctl(id);
+        if (id == ID_GAP && code == EN_CHANGE) update_preview();
+        break;
+    case ID_AUTO: g_auto = TRUE; update_preview(); save_settings(); break;
+    case ID_BORDERLESS: case ID_ONE_BORDERLESS: save_settings(); break;
+    case ID_TASKBAR: case ID_169: update_preview(); save_settings(); break;
+    case ID_TILE_APP: do_tile(TRUE); break;
+    case ID_TILE_ALL: do_tile(FALSE); break;
+    case ID_BORDERS_BACK: do_borders_back(); break;
+
+    case ID_WIN:
+        if (code == CBN_SELCHANGE) fill_from_window(selected_window());
+        else if (code == CBN_DROPDOWN) refresh_windows(NULL);
+        break;
+    case ID_WIN_REFRESH: refresh_windows(NULL); status(L"%d windows listed.", g_nwins); break;
+    case ID_READ: fill_from_window(selected_window()); break;
+    case ID_APPLY: do_apply(); break;
+    case ID_ONE_BORDER_BACK: {
+        HWND h = selected_window();
+        if (h) { set_borderless(h, FALSE); status(L"Gave the title bar back."); }
+        else status(L"Pick a window first.");
+        break;
+    }
+    case ID_DRAG_UNLOCK:
+        set_drag_unlock(checked(ID_DRAG_UNLOCK));
+        save_settings();
+        status(checked(ID_DRAG_UNLOCK) ? L"Drag unlock is on: drag any window's edge past its minimum size."
+                                       : L"Drag unlock is off.");
+        break;
+
+    case ID_TH_SYS: case ID_TH_LIGHT: case ID_TH_DARK:
+        g_theme = id - ID_TH_SYS; sync_settings_states(); apply_theme(); save_settings(); break;
+    case ID_ACC0: case ID_ACC1: case ID_ACC2: case ID_ACC3: case ID_ACC4: case ID_ACC5:
+        g_accent = id - ID_ACC0; sync_settings_states(); apply_theme(); save_settings(); break;
+    case ID_TOPMOST: g_topmost = checked(ID_TOPMOST); apply_topmost(); save_settings(); break;
+    case ID_STARTUP: set_startup(checked(ID_STARTUP)); set_state(ID_STARTUP, startup_enabled()); break;
+    case ID_HOTKEYS: g_hotkeys = checked(ID_HOTKEYS); register_hotkeys(); save_settings(); break;
+    case ID_UPD_AUTO: ini_set_int(L"check_updates", checked(ID_UPD_AUTO)); break;
+    case ID_UPD_CHECK: start_update_check(TRUE); break;
+    case ID_UPD_PAGE: ShellExecuteW(NULL, L"open", RELEASES_PAGE, NULL, NULL, SW_SHOWNORMAL); break;
+    case ID_OPEN_FOLDER: {
+        wchar_t dir[MAX_PATH];
+        lstrcpyW(dir, g_ini);
+        wchar_t *s = wcsrchr(dir, L'\\');
+        if (s) *s = 0;
+        ShellExecuteW(NULL, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
+        break;
+    }
+    case ID_DONE: case IDCANCEL:
+        if (g_settings) DestroyWindow(g_settings);
+        break;
+    case IDOK: {
+        HWND f = GetFocus();
+        if (f == ctl(ID_W) || f == ctl(ID_H) || f == ctl(ID_X) || f == ctl(ID_Y) || f == ctl(ID_WIN)) do_apply();
+        else if (g_page == P_GRID) do_tile(TRUE);
+        break;
+    }
+    }
+}
+
+/* ================================================================== window procs */
+static BOOL in_picker(int x, int y, int *col, int *row)
+{
+    Ctl *c = find_id(ID_PICKER);
+    RECT r = srect(c);
+    int cell = S(20) + S(3);
+    if (g_page != P_GRID || x < r.left || y < r.top || x >= r.right || y >= r.bottom) return FALSE;
+    *col = (x - r.left) / cell + 1;
+    *row = (y - r.top) / cell + 1;
+    if (*col > 8) *col = 8;
+    if (*row > 6) *row = 6;
+    return TRUE;
+}
+
+static LRESULT common_msg(HWND hwnd, int win, UINT msg, WPARAM wp, LPARAM lp, BOOL *handled)
+{
+    *handled = TRUE;
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: paint_window(hwnd, win); return 0;
+    case WM_DRAWITEM: draw_item((DRAWITEMSTRUCT *)lp); return TRUE;
+    case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, T.text);
+        SetBkColor(dc, T.edit);
+        return (LRESULT)g_br_edit;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, T.text);
+        SetBkColor(dc, T.card);
+        return (LRESULT)g_br_card;
+    }
+    case WM_COMMAND: on_command(LOWORD(wp), HIWORD(wp)); return 0;
+    }
+    *handled = FALSE;
+    return 0;
+}
+
+static LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    BOOL handled;
+    LRESULT r = common_msg(hwnd, 1, msg, wp, lp, &handled);
+    if (handled) return r;
+    switch (msg) {
+    case WM_CREATE:
+        g_settings = hwnd;
+        create_controls(hwnd, 1);
+        layout(hwnd, 1);
+        fit_window_to_client(hwnd, 1);
+        sync_settings_states();
+        theme_controls(hwnd);
+        return 0;
+    case WM_DPICHANGED: {
+        RECT *rr = (RECT *)lp;
+        layout(hwnd, 1);
+        SetWindowPos(hwnd, NULL, rr->left, rr->top, rr->right - rr->left, rr->bottom - rr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    case WM_DESTROY:
+        for (int i = 0; i < NCTL; i++) if (g_ctl[i].win == 1) g_ctl[i].hwnd = NULL;
+        g_settings = NULL;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    BOOL handled;
+    LRESULT r = common_msg(hwnd, 0, msg, wp, lp, &handled);
+    if (handled) return r;
+    switch (msg) {
+    case WM_CREATE:
+        g_main = hwnd;
+        if (pGetDpiForWindow) g_dpi = pGetDpiForWindow(hwnd);
+        make_fonts();
+        create_controls(hwnd, 0);
+        load_settings();
+        layout(hwnd, 0);
+        fit_window_to_client(hwnd, 0);
+        refresh_screens();
+        refresh_apps(TRUE);
+        refresh_windows(NULL);
+        set_page(ini_int(L"page", P_GRID) == P_RESIZE ? P_RESIZE : P_GRID);
+        theme_controls(hwnd);
+        register_hotkeys();
+        set_drag_unlock(checked(ID_DRAG_UNLOCK));
+        apply_topmost();
+        if (ini_int(L"check_updates", 1)) start_update_check(FALSE);
+        return 0;
+    case WM_DPICHANGED: {
+        RECT *rr = (RECT *)lp;
+        g_dpi = HIWORD(wp);
+        make_fonts();
+        layout(hwnd, 0);
+        if (g_settings) layout(g_settings, 1);
+        SetWindowPos(hwnd, NULL, rr->left, rr->top, rr->right - rr->left, rr->bottom - rr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_SETTINGCHANGE:
+        if (lp && lstrcmpW((const wchar_t *)lp, L"ImmersiveColorSet") == 0 && g_theme == 0) apply_theme();
+        break;
+    case WM_DISPLAYCHANGE:
+        refresh_screens();
+        update_preview();
+        break;
+    case WM_MOUSEMOVE: {
+        int col, row, x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        if (in_picker(x, y, &col, &row)) {
+            if (col != g_hc || row != g_hr) {
+                TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&t);
+                g_hc = col; g_hr = row;
+                update_preview();
+            }
+        } else if (g_hc) { g_hc = g_hr = 0; update_preview(); }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_hc) { g_hc = g_hr = 0; update_preview(); }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        int col, row;
+        if (in_picker(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &col, &row)) {
+            g_auto = FALSE; g_cols = col; g_rows = row;
+            update_preview();
+            save_settings();
+            status(L"Grid set to %d " TIMES L" %d. Press Tile this app.", col, row);
+        }
+        return 0;
+    }
+    case WM_SETCURSOR: {
+        POINT p;
+        int col, row;
+        GetCursorPos(&p);
+        ScreenToClient(hwnd, &p);
+        if (LOWORD(lp) == HTCLIENT && in_picker(p.x, p.y, &col, &row)) { SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND)); return TRUE; }
+        break;
+    }
+    case WM_APP_UPDATE: on_update_info((UpdateInfo *)lp); return 0;
+    case WM_APP_DOWNLOADED: on_downloaded((UpdateInfo *)lp); return 0;
+    case WM_APP_SETGRID:
+        if (wp == 0 || lp == 0) g_auto = TRUE;
+        else { g_auto = FALSE; g_cols = (int)wp; g_rows = (int)lp; }
+        update_preview();
+        return 0;
+    case WM_HOTKEY:
+        switch ((int)wp) {
+        case HK_TILE: do_tile(TRUE); break;
+        case HK_PICK: do_pick(); break;
+        case HK_SHRINK: do_scale(1.0 / 1.1); break;
+        case HK_GROW: do_scale(1.1); break;
+        }
+        return 0;
+    case WM_TIMER:
+        if (wp == TIMER_DRAG) {
+            int btn = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+            if (GetAsyncKeyState(btn) & 0x8000) drag_apply();
+        } else if (wp == TIMER_DRAG_FINAL) {
+            KillTimer(hwnd, TIMER_DRAG_FINAL);
+            if (g_drag.have_last && IsWindow(g_drag.h)) {
+                RECT now, d = g_drag.last;
+                if (GetWindowRect(g_drag.h, &now) && (abs(now.right - now.left - (d.right - d.left)) > 1 ||
+                                                      abs(now.bottom - now.top - (d.bottom - d.top)) > 1))
+                    SetWindowPos(g_drag.h, NULL, d.left, d.top, d.right - d.left, d.bottom - d.top, BASE_FLAGS | SWP_NOSENDCHANGING);
+            }
+        }
+        return 0;
+    case WM_CLOSE: {
+        RECT wr;
+        if (!IsIconic(hwnd) && GetWindowRect(hwnd, &wr)) { ini_set_int(L"winx", wr.left); ini_set_int(L"winy", wr.top); }
+        save_settings();
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    case WM_DESTROY:
+        for (int i = HK_TILE; i <= HK_GROW; i++) UnregisterHotKey(hwnd, i);
+        set_drag_unlock(FALSE);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
+{
+    (void)prev;
+    WNDCLASSEXW wc = { sizeof wc };
+    INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_STANDARD_CLASSES };
+    MSG m;
+
+    g_inst = inst;
+    enable_dpi_awareness();
+
+    HANDLE mutex = CreateMutexW(NULL, TRUE, L"AppResizer.SingleInstance");
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND other = FindWindowW(L"AppResizerMain", NULL);
+        if (other) { ShowWindow(other, SW_RESTORE); SetForegroundWindow(other); }
+        return 0;
+    }
+    if (cmd && wcsstr(cmd, L"--minimized")) show = SW_SHOWMINNOACTIVE;
+    GetModuleFileNameW(NULL, g_exe, MAX_PATH);
+    {
+        wchar_t old[MAX_PATH + 8];
+        swprintf(old, MAX_PATH + 8, L"%ls.old", g_exe);
+        for (int i = 0; i < 10 && GetFileAttributesW(old) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(old); i++) Sleep(200);
+    }
+    swprintf(g_upd_title, 64, L"Updates  " DOT L"  you have version %ls", APP_VERSION);
+
+    InitCommonControlsEx(&icc);
+    {
+        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+        if (dwm) {
+            pDwmGetWindowAttribute = (DwmGetWindowAttribute_t)GetProcAddress(dwm, "DwmGetWindowAttribute");
+            pDwmSetWindowAttribute = (DwmSetWindowAttribute_t)GetProcAddress(dwm, "DwmSetWindowAttribute");
+        }
+        pGetDpiForWindow = (GetDpiForWindow_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    }
+    ini_path();
+    g_theme = ini_int(L"theme", 0);
+    g_accent = ini_int(L"accent", 0);
+    g_topmost = ini_int(L"topmost", 0);
+    g_hotkeys = ini_int(L"hotkeys", 1);
+    apply_theme();
+
+    wc.lpfnWndProc = main_proc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = L"AppResizerMain";
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    RegisterClassExW(&wc);
+    wc.lpfnWndProc = settings_proc;
+    wc.lpszClassName = L"AppResizerSettings";
+    RegisterClassExW(&wc);
+
+    int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
+    {
+        POINT p = { ini_int(L"winx", -32000), ini_int(L"winy", -32000) };
+        POINT p2 = { p.x + 100, p.y + 20 };
+        if (p.x != -32000 && MonitorFromPoint(p2, MONITOR_DEFAULTTONULL)) { x = p.x; y = p.y; }
+    }
+    HWND hwnd = CreateWindowExW(0, L"AppResizerMain", APP_TITLE L" " APP_VERSION,
+                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+                                x, y, 560, 560, NULL, NULL, inst, NULL);
+    if (!hwnd) return 1;
+    ShowWindow(hwnd, show);
+    UpdateWindow(hwnd);
+    if (cmd && wcsstr(cmd, L"--updated")) status(L"Updated to version %ls.", APP_VERSION);
+
+    while (GetMessageW(&m, NULL, 0, 0) > 0) {
+        if (g_settings && (m.hwnd == g_settings || IsChild(g_settings, m.hwnd)) && IsDialogMessageW(g_settings, &m)) continue;
+        if (IsDialogMessageW(hwnd, &m)) continue;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    if (mutex) CloseHandle(mutex);
+    if (g_relaunch) {   /* start the freshly installed version */
+        STARTUPINFOW si = { sizeof si };
+        PROCESS_INFORMATION pi;
+        wchar_t line[MAX_PATH + 32];
+        swprintf(line, MAX_PATH + 32, L"\"%ls\" --updated", g_exe);
+        if (CreateProcessW(g_exe, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    return (int)m.wParam;
+}
