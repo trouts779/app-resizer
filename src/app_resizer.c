@@ -61,15 +61,15 @@ enum {
     ID_NONE = 0,
     ID_NAV_GRID = 100, ID_NAV_RESIZE, ID_SETTINGS_BTN,
     ID_APP = 110, ID_APP_REFRESH, ID_SCREEN, ID_GAP, ID_PICKER, ID_PREVIEW, ID_AUTO,
-    ID_BORDERLESS, ID_TASKBAR, ID_169, ID_TILE_APP, ID_TILE_ALL, ID_BORDERS_BACK,
+    ID_BORDERLESS, ID_TASKBAR, ID_169, ID_TILE_APP, ID_TILE_ALL, ID_BORDERS_BACK, ID_SWAP,
     ID_WIN = 130, ID_WIN_REFRESH, ID_W, ID_H, ID_X, ID_Y, ID_READ, ID_ONE_BORDERLESS,
     ID_APPLY, ID_ONE_BORDER_BACK, ID_DRAG_UNLOCK,
     ID_TH_SYS = 150, ID_TH_LIGHT, ID_TH_DARK, ID_ACC0, ID_ACC1, ID_ACC2, ID_ACC3, ID_ACC4, ID_ACC5,
     ID_TOPMOST = 160, ID_STARTUP, ID_HOTKEYS, ID_OPEN_FOLDER, ID_DONE,
     ID_UPD_AUTO = 170, ID_UPD_CHECK, ID_UPD_PAGE
 };
-enum { HK_TILE = 1, HK_PICK, HK_SHRINK, HK_GROW };
-enum { TIMER_DRAG = 1, TIMER_DRAG_FINAL, TIMER_KEEP_MOVE };
+enum { HK_TILE = 1, HK_PICK, HK_SHRINK, HK_GROW, HK_SWAP };
+enum { TIMER_DRAG = 1, TIMER_DRAG_FINAL, TIMER_KEEP_MOVE, TIMER_SWAP_PICK };
 #define WM_APP_SETGRID (WM_APP + 1)   /* wParam cols, lParam rows (0 = Auto); used by tests */
 #define WM_APP_UPDATE (WM_APP + 2)    /* lParam: UpdateInfo* from the check thread */
 #define WM_APP_DOWNLOADED (WM_APP + 3) /* lParam: UpdateInfo* from the download thread */
@@ -146,6 +146,10 @@ static GetDpiForWindow_t pGetDpiForWindow;
 static HWINEVENTHOOK g_hook;
 static struct { HWND h; RECT r0, last; POINT p0; int ht; BOOL active, have_last, forced; } g_drag;
 static void keep_track(HWND h);
+static void hint_show(HWND below, const RECT *r, const wchar_t *label);
+static void hint_hide(void);
+static void swap_pick_cancel(void);
+static void do_swap_hotkey(void);
 
 static const COLORREF ACCENTS[6] = {
     RGB(0x2F, 0x7B, 0xEA), RGB(0x8B, 0x5C, 0xF6), RGB(0x1F, 0x9D, 0x68),
@@ -164,7 +168,7 @@ static Ctl g_ctl[] = {
     { ID_SETTINGS_BTN, K_BTN, 0, P_ALL, 0, L"Settings", 424, 12, 100, 28 },
 
     /* grid page */
-    { ID_NONE, K_CARD, 0, P_GRID, 0, NULL, 16, 52, 508, 398 },
+    { ID_NONE, K_CARD, 0, P_GRID, 0, NULL, 16, 52, 508, 426 },
     { ID_NONE, K_TITLE, 0, P_GRID, 1, L"Tile windows in a grid", 32, 64, 300, 20 },
     { ID_NONE, K_TEXT, 0, P_GRID, 1, L"App", 32, 96, 46, 20 },
     { ID_APP, K_COMBO_EDIT, 0, P_GRID, 1, NULL, 84, 92, 314, 300 },
@@ -182,9 +186,10 @@ static Ctl g_ctl[] = {
     { ID_BORDERLESS, K_TOGGLE, 0, P_GRID, 1, L"Hide title bars", 32, 346, 230, 24 },
     { ID_TASKBAR, K_TOGGLE, 0, P_GRID, 1, L"Keep the taskbar visible", 276, 346, 232, 24 },
     { ID_169, K_TOGGLE, 0, P_GRID, 1, L"Auto prefers 16:9 cells (games)", 32, 374, 300, 24 },
-    { ID_TILE_APP, K_PRIMARY, 0, P_GRID, 1, L"Tile this app   (Ctrl+Alt+T)", 32, 406, 206, 32 },
-    { ID_TILE_ALL, K_BTN, 0, P_GRID, 1, L"Tile all on screen", 246, 406, 140, 32 },
-    { ID_BORDERS_BACK, K_BTN, 0, P_GRID, 1, L"Borders back", 394, 406, 114, 32 },
+    { ID_SWAP, K_TOGGLE, 0, P_GRID, 1, L"Swap spots: drop a tiled window onto another (hold Shift to just move)", 32, 402, 476, 24 },
+    { ID_TILE_APP, K_PRIMARY, 0, P_GRID, 1, L"Tile this app   (Ctrl+Alt+T)", 32, 434, 206, 32 },
+    { ID_TILE_ALL, K_BTN, 0, P_GRID, 1, L"Tile all on screen", 246, 434, 140, 32 },
+    { ID_BORDERS_BACK, K_BTN, 0, P_GRID, 1, L"Borders back", 394, 434, 114, 32 },
 
     /* resize page */
     { ID_NONE, K_CARD, 0, P_RESIZE, 0, NULL, 16, 52, 508, 196 },
@@ -214,9 +219,10 @@ static Ctl g_ctl[] = {
       L"Nothing is injected into the app.", 32, 328, 476, 50 },
     { ID_NONE, K_SUB, 0, P_RESIZE, 1,
       L"Hotkeys from anywhere:  Ctrl+Alt+T tile the app  " DOT L"  Ctrl+Alt+P pick the window under the mouse  "
-      DOT L"  Ctrl+Alt+Up / Down grow or shrink it by 10%", 32, 386, 476, 40 },
+      DOT L"  Ctrl+Alt+Up / Down grow or shrink it by 10%  " DOT L"  Ctrl+Alt+S over one window, then over another: "
+      L"swap them", 32, 380, 476, 54 },
 
-    { ID_NONE, K_STATUS, 0, P_ALL, 0, g_status, 20, 458, 500, 32 },
+    { ID_NONE, K_STATUS, 0, P_ALL, 0, g_status, 20, 486, 500, 32 },
 
     /* settings window */
     { ID_NONE, K_HEADER, 1, P_ALL, 0, L"Settings", 20, 12, 200, 28 },
@@ -234,7 +240,7 @@ static Ctl g_ctl[] = {
     { ID_ACC5, K_SWATCH, 1, P_ALL, 1, L"Red", 222, 150, 30, 30 },
     { ID_TOPMOST, K_TOGGLE, 1, P_ALL, 1, L"Keep App Resizer on top", 32, 196, 316, 24 },
     { ID_STARTUP, K_TOGGLE, 1, P_ALL, 1, L"Start with Windows (minimised)", 32, 224, 316, 24 },
-    { ID_HOTKEYS, K_TOGGLE, 1, P_ALL, 1, L"Global hotkeys (Ctrl+Alt+T, P, Up, Down)", 32, 252, 316, 24 },
+    { ID_HOTKEYS, K_TOGGLE, 1, P_ALL, 1, L"Global hotkeys (Ctrl+Alt+T, P, S, Up, Down)", 32, 252, 316, 24 },
     { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 300, 348, 124 },
     { ID_NONE, K_TITLE, 1, P_ALL, 1, g_upd_title, 32, 312, 316, 20 },
     { ID_UPD_AUTO, K_TOGGLE, 1, P_ALL, 1, L"Check for updates when App Resizer starts", 32, 338, 316, 24 },
@@ -246,7 +252,7 @@ static Ctl g_ctl[] = {
 };
 #define NCTL (int)(sizeof g_ctl / sizeof g_ctl[0])
 static const int CLIENT_W[2] = { 540, 380 };
-static const int CLIENT_H[2] = { 496, 486 };
+static const int CLIENT_H[2] = { 524, 486 };
 
 /* ================================================================== helpers */
 static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
@@ -750,6 +756,7 @@ static void save_settings(void)
     ini_set_int(L"favour169", checked(ID_169));
     ini_set_int(L"one_borderless", checked(ID_ONE_BORDERLESS));
     ini_set_int(L"drag_unlock", checked(ID_DRAG_UNLOCK));
+    ini_set_int(L"swap_drop", checked(ID_SWAP));
     ini_set_int(L"w", get_int(ID_W, 640));
     ini_set_int(L"h", get_int(ID_H, 360));
     ini_set_int(L"theme", g_theme);
@@ -779,6 +786,7 @@ static void load_settings(void)
     set_state(ID_169, ini_int(L"favour169", 1));
     set_state(ID_ONE_BORDERLESS, ini_int(L"one_borderless", 0));
     set_state(ID_DRAG_UNLOCK, ini_int(L"drag_unlock", 0));
+    set_state(ID_SWAP, ini_int(L"swap_drop", 1));
     set_state(ID_AUTO, g_auto);
 }
 
@@ -1428,8 +1436,9 @@ typedef struct {
 } Keep;
 static Keep g_keep[MAX_KEEP]; static int g_nkeep;
 /* a title-bar drag we took over from Windows (its move loop re-applies the minimum every pixel) */
-static struct { HWND h; POINT p0; RECT r0; BOOL active; } g_kmove;
+static struct { HWND h; POINT p0; RECT r0, home; BOOL active; } g_kmove;   /* home: its spot before the drag */
 static struct { DWORD pid; HWINEVENTHOOK loc, mv; } g_kp[MAX_KEEP_PROCS]; static int g_nkp;
+static Keep *swap_target_at(POINT p, HWND self);
 
 static BOOL before(DWORD until) { return (LONG)(until - GetTickCount()) > 0; }
 static BOOL same_size(const RECT *a, const RECT *b)
@@ -1463,7 +1472,7 @@ static void keep_prune(void)
 }
 static void keep_forget(Keep *k)
 {
-    if (g_kmove.active && g_kmove.h == k->h) { g_kmove.active = FALSE; KillTimer(g_main, TIMER_KEEP_MOVE); }
+    if (g_kmove.active && g_kmove.h == k->h) { g_kmove.active = FALSE; KillTimer(g_main, TIMER_KEEP_MOVE); hint_hide(); }
     *k = g_keep[--g_nkeep];
     keep_prune();
 }
@@ -1484,6 +1493,8 @@ static void keep_take_move(Keep *k, const RECT *cur)
 {
     int w = k->r.right - k->r.left, hh = k->r.bottom - k->r.top;
     if (g_kmove.active && g_kmove.h == k->h) return;
+    swap_pick_cancel();
+    g_kmove.home = k->r;
     g_kmove.h = k->h;
     GetCursorPos(&g_kmove.p0);
     g_kmove.r0 = (RECT){ cur->left, cur->top, cur->left + w, cur->top + hh };
@@ -1502,9 +1513,9 @@ static void keep_move_tick(void)
 {
     POINT p;
     RECT now, d;
-    Keep *k = g_kmove.active ? keep_find(g_kmove.h) : NULL;
+    Keep *k = g_kmove.active ? keep_find(g_kmove.h) : NULL, *t;
     int btn = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
-    if (!k || !IsWindow(g_kmove.h)) { g_kmove.active = FALSE; KillTimer(g_main, TIMER_KEEP_MOVE); return; }
+    if (!k || !IsWindow(g_kmove.h)) { g_kmove.active = FALSE; KillTimer(g_main, TIMER_KEEP_MOVE); hint_hide(); return; }
     GetCursorPos(&p);
     d = g_kmove.r0;
     OffsetRect(&d, p.x - g_kmove.p0.x, p.y - g_kmove.p0.y);
@@ -1512,12 +1523,43 @@ static void keep_move_tick(void)
         SetWindowPos(g_kmove.h, NULL, d.left, d.top, d.right - d.left, d.bottom - d.top,
                      BASE_FLAGS | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
     k->r = d;
+    /* hovering another window App Resizer placed: offer to swap spots with it */
+    t = (checked(ID_SWAP) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) ? swap_target_at(p, g_kmove.h) : NULL;
+    if (t) hint_show(g_kmove.h, &t->r, L"Drop to swap"); else hint_hide();
     if (!(GetAsyncKeyState(btn) & 0x8000)) {   /* dropped */
         g_kmove.active = FALSE;
         KillTimer(g_main, TIMER_KEEP_MOVE);
+        hint_hide();
         k->moving = FALSE;
         k->enforce_until = GetTickCount() + 400;
+        if (t) {
+            RECT slot = t->r, home = g_kmove.home;
+            HWND th = t->h;
+            keep_set(k, slot.left, slot.top, slot.right - slot.left, slot.bottom - slot.top);
+            if ((t = keep_find(th))) {   /* (keep_set may have reshuffled the list) */
+                t->enforce_until = GetTickCount() + 400;
+                keep_set(t, home.left, home.top, home.right - home.left, home.bottom - home.top);
+            }
+            status(L"Swapped spots. Hold Shift while dropping to just move a window.");
+        }
     }
+}
+
+/* the window App Resizer placed that is under the mouse (topmost first), other than the one being dragged */
+static Keep *swap_target_at(POINT p, HWND self)
+{
+    Keep *hit = NULL;
+    int n = 0;
+    for (int i = 0; i < g_nkeep; i++) {
+        Keep *t = &g_keep[i];
+        if (t->h != self && IsWindowVisible(t->h) && !IsIconic(t->h) && !IsZoomed(t->h) && PtInRect(&t->r, p)) { hit = t; n++; }
+    }
+    if (n < 2) return hit;
+    for (HWND w = GetTopWindow(NULL); w; w = GetWindow(w, GW_HWNDNEXT)) {
+        Keep *t = w == self ? NULL : keep_find(w);
+        if (t && IsWindowVisible(w) && !IsIconic(w) && !IsZoomed(w) && PtInRect(&t->r, p)) return t;
+    }
+    return hit;
 }
 
 static void CALLBACK keep_event(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD thr, DWORD t)
@@ -1600,8 +1642,117 @@ static void keep_stop_all(void)
 {
     g_kmove.active = FALSE;
     KillTimer(g_main, TIMER_KEEP_MOVE);
+    hint_hide();
     while (g_nkp) keep_unhook(g_nkp - 1);
     g_nkeep = 0;
+}
+
+/* ================================================================== swap spots */
+/* A see-through, click-through tint over the spot a window will go to. Shown only while needed. */
+static HWND g_hint;
+static RECT g_hint_r;
+static wchar_t g_hint_text[32];
+static HWND g_swap_first;   /* Ctrl+Alt+S: the window picked first */
+
+static LRESULT CALLBACK hint_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        RECT r, in;
+        HDC dc = BeginPaint(hwnd, &ps);
+        HBRUSH fill = CreateSolidBrush(T.accent), edge = CreateSolidBrush(mix(T.accent, RGB(255, 255, 255), 0.55));
+        int b = S(4);
+        GetClientRect(hwnd, &r);
+        FillRect(dc, &r, edge);
+        in = r;
+        InflateRect(&in, -b, -b);
+        FillRect(dc, &in, fill);
+        DeleteObject(fill);
+        DeleteObject(edge);
+        SetBkMode(dc, TRANSPARENT);
+        text(dc, g_hint_text, r, g_font_title, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* below: the window the tint sits just under (the one being dragged); NULL = above everything */
+static void hint_show(HWND below, const RECT *r, const wchar_t *label)
+{
+    if (!g_hint) {
+        g_hint = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                 L"AppResizerHint", L"", WS_POPUP, 0, 0, 0, 0, NULL, NULL, g_inst, NULL);
+        if (!g_hint) return;
+        SetLayeredWindowAttributes(g_hint, 0, 120, LWA_ALPHA);
+    }
+    if (IsWindowVisible(g_hint) && EqualRect(&g_hint_r, r) && !lstrcmpW(g_hint_text, label)) return;
+    g_hint_r = *r;
+    lstrcpynW(g_hint_text, label, 32);
+    InvalidateRect(g_hint, NULL, FALSE);
+    SetWindowPos(g_hint, below ? below : HWND_TOPMOST, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+static void hint_hide(void)
+{
+    if (g_hint && IsWindowVisible(g_hint)) ShowWindow(g_hint, SW_HIDE);
+}
+
+static void swap_pick_cancel(void)
+{
+    if (!g_swap_first) return;
+    g_swap_first = NULL;
+    KillTimer(g_main, TIMER_SWAP_PICK);
+    hint_hide();
+}
+
+/* put each window where the other one is, at the other one's size, and keep them there */
+static void swap_windows(HWND a, HWND b)
+{
+    RECT ra, rb;
+    HWND w[2] = { a, b };
+    for (int i = 0; i < 2; i++) if (IsIconic(w[i]) || IsZoomed(w[i])) ShowWindow(w[i], SW_RESTORE);
+    if (!GetWindowRect(a, &ra) || !GetWindowRect(b, &rb)) return;
+    for (int i = 0; i < 2; i++) {
+        RECT to = i ? ra : rb;
+        Keep *k;
+        keep_track(w[i]);
+        if ((k = keep_find(w[i]))) { k->r = to; k->enforce_until = GetTickCount() + 500; }
+        SetWindowPos(w[i], NULL, to.left, to.top, to.right - to.left, to.bottom - to.top,
+                     BASE_FLAGS | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+    }
+}
+
+/* Ctrl+Alt+S over one window, then over another: they swap. Works for any window, title bar or not. */
+static void do_swap_hotkey(void)
+{
+    HWND h = window_under_cursor();
+    RECT r;
+    if (g_swap_first && !IsWindow(g_swap_first)) swap_pick_cancel();
+    if (is_ours_or_shell(h) || !GetWindowRect(h, &r)) {
+        swap_pick_cancel();
+        status(L"Point the mouse at a window, then press Ctrl+Alt+S.");
+        return;
+    }
+    if (!g_swap_first) {
+        g_swap_first = h;
+        hint_show(NULL, &r, L"Swap with...");
+        SetTimer(g_main, TIMER_SWAP_PICK, 10000, NULL);
+        status(L"Now point at the window to swap with and press Ctrl+Alt+S again.");
+        return;
+    }
+    if (h == g_swap_first) { swap_pick_cancel(); status(L"Swap cancelled."); return; }
+    {
+        HWND first = g_swap_first;
+        swap_pick_cancel();
+        swap_windows(first, h);
+        status(L"Swapped the two windows.");
+    }
 }
 
 /* ================================================================== hotkeys, startup */
@@ -1609,12 +1760,13 @@ static void register_hotkeys(void)
 {
     wchar_t missing[128] = L"";
     UINT mods = MOD_CONTROL | MOD_ALT | 0x4000 /*MOD_NOREPEAT*/;
-    for (int i = HK_TILE; i <= HK_GROW; i++) UnregisterHotKey(g_main, i);
+    for (int i = HK_TILE; i <= HK_SWAP; i++) UnregisterHotKey(g_main, i);
     if (!g_hotkeys) return;
     if (!RegisterHotKey(g_main, HK_TILE, mods, 'T')) lstrcatW(missing, L" Ctrl+Alt+T");
     if (!RegisterHotKey(g_main, HK_PICK, mods, 'P')) lstrcatW(missing, L" Ctrl+Alt+P");
     if (!RegisterHotKey(g_main, HK_SHRINK, MOD_CONTROL | MOD_ALT, VK_DOWN)) lstrcatW(missing, L" Ctrl+Alt+Down");
     if (!RegisterHotKey(g_main, HK_GROW, MOD_CONTROL | MOD_ALT, VK_UP)) lstrcatW(missing, L" Ctrl+Alt+Up");
+    if (!RegisterHotKey(g_main, HK_SWAP, mods, 'S')) lstrcatW(missing, L" Ctrl+Alt+S");
     if (missing[0]) status(L"Another app already uses%ls. The buttons still work.", missing);
 }
 
@@ -1984,6 +2136,11 @@ static void on_command(int id, int code)
         break;
     case ID_AUTO: g_auto = TRUE; update_preview(); save_settings(); break;
     case ID_BORDERLESS: case ID_ONE_BORDERLESS: save_settings(); break;
+    case ID_SWAP:
+        save_settings();
+        status(checked(ID_SWAP) ? L"Drop a tiled window onto another one and they swap spots."
+                                : L"Swapping by drag is off. Ctrl+Alt+S still swaps two windows.");
+        break;
     case ID_TASKBAR: case ID_169: update_preview(); save_settings(); break;
     case ID_TILE_APP: do_tile(TRUE); break;
     case ID_TILE_ALL: do_tile(FALSE); break;
@@ -2193,6 +2350,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case HK_PICK: do_pick(); break;
         case HK_SHRINK: do_scale(1.0 / 1.1); break;
         case HK_GROW: do_scale(1.1); break;
+        case HK_SWAP: do_swap_hotkey(); break;
         }
         return 0;
     case WM_TIMER:
@@ -2201,6 +2359,9 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (GetAsyncKeyState(btn) & 0x8000) drag_apply();
         } else if (wp == TIMER_KEEP_MOVE) {
             keep_move_tick();
+        } else if (wp == TIMER_SWAP_PICK) {
+            swap_pick_cancel();
+            status(L"Swap cancelled.");
         } else if (wp == TIMER_DRAG_FINAL) {
             KillTimer(hwnd, TIMER_DRAG_FINAL);
             if (g_drag.have_last && IsWindow(g_drag.h)) {
@@ -2220,7 +2381,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_DESTROY:
-        for (int i = HK_TILE; i <= HK_GROW; i++) UnregisterHotKey(hwnd, i);
+        for (int i = HK_TILE; i <= HK_SWAP; i++) UnregisterHotKey(hwnd, i);
         set_drag_unlock(FALSE);
         keep_stop_all();
         PostQuitMessage(0);
@@ -2281,6 +2442,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     RegisterClassExW(&wc);
     wc.lpfnWndProc = settings_proc;
     wc.lpszClassName = L"AppResizerSettings";
+    RegisterClassExW(&wc);
+    wc.lpfnWndProc = hint_proc;
+    wc.lpszClassName = L"AppResizerHint";
+    wc.hIcon = wc.hIconSm = NULL;
     RegisterClassExW(&wc);
 
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
