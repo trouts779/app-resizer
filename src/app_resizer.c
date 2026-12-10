@@ -14,6 +14,11 @@
  * process) and, only while a drag is in progress, makes the window follow the mouse.
  * No DLL injection, no SetWindowsHookEx, no reading other processes' memory.
  *
+ * Keep size: windows App Resizer sized keep that size and position when they are restored from
+ * maximize/minimize or moved (Windows would clamp them back to the app's minimum). One
+ * out-of-context WinEvent hook per process that owns such a window, so we only hear about
+ * those windows; nothing runs while they sit still.
+ *
  * Resources: no polling while idle. The only timer runs during a window drag when drag unlock
  * is on. Global keys use RegisterHotKey.
  *
@@ -139,7 +144,8 @@ static GetDpiForWindow_t pGetDpiForWindow;
 
 /* drag unlock */
 static HWINEVENTHOOK g_hook;
-static struct { HWND h; RECT r0, last; POINT p0; int ht; BOOL active, have_last; } g_drag;
+static struct { HWND h; RECT r0, last; POINT p0; int ht; BOOL active, have_last, forced; } g_drag;
+static void keep_track(HWND h);
 
 static const COLORREF ACCENTS[6] = {
     RGB(0x2F, 0x7B, 0xEA), RGB(0x8B, 0x5C, 0xF6), RGB(0x1F, 0x9D, 0x68),
@@ -461,7 +467,9 @@ static BOOL force_resize(HWND h, int x, int y, int w, int hh, BOOL borderless,
         if (get_rect(h, &now) && !close_size(&now, &target) && !**note)
             *note = L"the app resized itself back after the change";
     }
-    return get_rect(h, &now) && close_size(&now, &target);
+    BOOL ok = get_rect(h, &now) && close_size(&now, &target);
+    if (ok) keep_track(h);
+    return ok;
 }
 
 /* ================================================================== grid math */
@@ -1355,9 +1363,20 @@ static void drag_apply(void)
     if (abs(now.left - d.left) <= 1 && abs(now.top - d.top) <= 1 &&
         abs(now.right - d.right) <= 1 && abs(now.bottom - d.bottom) <= 1) return;
     /* Windows clamped the drag: put the window where the mouse says, skipping the min-size check */
+    g_drag.forced = TRUE;
     SetWindowPos(g_drag.h, NULL, d.left, d.top, d.right - d.left, d.bottom - d.top,
                  BASE_FLAGS | SWP_NOSENDCHANGING);
 }
+
+/* which part of the window the mouse is on (HTLEFT..HTBOTTOMRIGHT = a resize border); -1 if hung */
+static int hit_test(HWND h, POINT p)
+{
+    DWORD_PTR res = 0;
+    if (!SendMessageTimeoutW(h, WM_NCHITTEST, 0, MAKELPARAM((WORD)p.x, (WORD)p.y), SMTO_ABORTIFHUNG, 100, &res))
+        return -1;
+    return (int)(LRESULT)res;
+}
+static BOOL is_size_ht(int ht) { return ht >= HTLEFT && ht <= HTBOTTOMRIGHT; }
 
 static void CALLBACK win_event(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD thr, DWORD t)
 {
@@ -1365,19 +1384,17 @@ static void CALLBACK win_event(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LON
     if (obj != OBJID_WINDOW || !h || is_ours_or_shell(h)) return;
     if (ev == EVENT_SYSTEM_MOVESIZESTART) {
         POINT p;
-        DWORD_PTR res = 0;
         GetCursorPos(&p);
         g_drag.active = FALSE;
-        if (!SendMessageTimeoutW(h, WM_NCHITTEST, 0, MAKELPARAM((WORD)p.x, (WORD)p.y), SMTO_ABORTIFHUNG, 100, &res))
-            return;
-        int ht = (int)(LRESULT)res;
-        if (ht < HTLEFT || ht > HTBOTTOMRIGHT) return;   /* a move, not a resize */
+        int ht = hit_test(h, p);
+        if (!is_size_ht(ht)) return;   /* a move, not a resize (or hung) */
         GetWindowRect(h, &g_drag.r0);
         g_drag.p0 = p;
         g_drag.h = h;
         g_drag.ht = ht;
         g_drag.active = TRUE;
         g_drag.have_last = FALSE;
+        g_drag.forced = FALSE;
         SetTimer(g_main, TIMER_DRAG, 15, NULL);
     } else if (ev == EVENT_SYSTEM_MOVESIZEEND && g_drag.active && h == g_drag.h) {
         KillTimer(g_main, TIMER_DRAG);
@@ -1398,6 +1415,141 @@ static void set_drag_unlock(BOOL on)
         KillTimer(g_main, TIMER_DRAG);
         g_drag.active = FALSE;
     }
+}
+
+/* ================================================================== keep size */
+#define MAX_KEEP 64
+#define MAX_KEEP_PROCS 32
+typedef struct {
+    HWND h; RECT r;                     /* the size and place to keep (outer window rect) */
+    BOOL minmax, moving, sizing;        /* seen minimized/maximized; title-bar drag; edge drag */
+    DWORD enforce_until, adopt_until;   /* short windows after a restore / a drag */
+    DWORD fix_t0; int fixes;            /* runaway guard: an app that fights back is let go */
+} Keep;
+static Keep g_keep[MAX_KEEP]; static int g_nkeep;
+static struct { DWORD pid; HWINEVENTHOOK loc, mv; } g_kp[MAX_KEEP_PROCS]; static int g_nkp;
+
+static BOOL before(DWORD until) { return (LONG)(until - GetTickCount()) > 0; }
+static BOOL same_size(const RECT *a, const RECT *b)
+{
+    return abs((a->right - a->left) - (b->right - b->left)) <= 2 && abs((a->bottom - a->top) - (b->bottom - b->top)) <= 2;
+}
+static Keep *keep_find(HWND h)
+{
+    for (int i = 0; i < g_nkeep; i++) if (g_keep[i].h == h) return &g_keep[i];
+    return NULL;
+}
+static void keep_unhook(int i)
+{
+    if (g_kp[i].loc) UnhookWinEvent(g_kp[i].loc);
+    if (g_kp[i].mv) UnhookWinEvent(g_kp[i].mv);
+    g_kp[i] = g_kp[--g_nkp];
+}
+/* drop closed windows, and the hooks of processes that no longer own a kept window */
+static void keep_prune(void)
+{
+    for (int i = g_nkeep - 1; i >= 0; i--) if (!IsWindow(g_keep[i].h)) g_keep[i] = g_keep[--g_nkeep];
+    for (int j = g_nkp - 1; j >= 0; j--) {
+        BOOL used = FALSE;
+        for (int i = 0; i < g_nkeep && !used; i++) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(g_keep[i].h, &pid);
+            used = pid == g_kp[j].pid;
+        }
+        if (!used) keep_unhook(j);
+    }
+}
+static void keep_forget(Keep *k)
+{
+    *k = g_keep[--g_nkeep];
+    keep_prune();
+}
+static void keep_set(Keep *k, int x, int y, int w, int h)
+{
+    DWORD now = GetTickCount();
+    if (!k->moving) {
+        if (now - k->fix_t0 > 1000) { k->fix_t0 = now; k->fixes = 0; }
+        if (++k->fixes > 20) { keep_forget(k); return; }   /* the app keeps resizing itself: stop */
+    }
+    k->r = (RECT){ x, y, x + w, y + h };
+    SetWindowPos(k->h, NULL, x, y, w, h, BASE_FLAGS | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+}
+
+static void CALLBACK keep_event(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD thr, DWORD t)
+{
+    (void)hk; (void)thr; (void)t;
+    if (obj != OBJID_WINDOW || child != CHILDID_SELF || !h) return;
+    Keep *k = keep_find(h);
+    RECT cur;
+    if (!k) return;
+    if (!IsWindow(h)) { keep_forget(k); return; }
+    if (ev == EVENT_SYSTEM_MOVESIZESTART) {
+        POINT p;
+        GetCursorPos(&p);
+        if (is_size_ht(hit_test(h, p))) k->sizing = TRUE; else k->moving = TRUE;
+        return;
+    }
+    if (ev == EVENT_SYSTEM_MOVESIZEEND) {
+        if (k->sizing) {   /* the user chose a new size: keep that (drag unlock may still fix it up) */
+            k->sizing = FALSE;
+            k->adopt_until = GetTickCount() + 400;
+            if (GetWindowRect(h, &cur) && !IsIconic(h) && !IsZoomed(h)) k->r = cur;
+        } else if (k->moving) {   /* the app may clamp once more on WM_EXITSIZEMOVE */
+            k->moving = FALSE;
+            k->enforce_until = GetTickCount() + 400;
+            if (GetWindowRect(h, &cur) && !IsIconic(h) && !IsZoomed(h) && !same_size(&cur, &k->r))
+                keep_set(k, cur.left, cur.top, k->r.right - k->r.left, k->r.bottom - k->r.top);
+        }
+        return;
+    }
+    /* EVENT_OBJECT_LOCATIONCHANGE */
+    if (IsIconic(h) || IsZoomed(h)) { k->minmax = TRUE; return; }
+    if (k->sizing || !GetWindowRect(h, &cur)) return;
+    if (before(k->adopt_until)) { k->r = cur; return; }
+    int w = k->r.right - k->r.left, hh = k->r.bottom - k->r.top;
+    if (k->minmax) {   /* back from maximized or minimized: same size, same place as before */
+        k->minmax = FALSE;
+        k->enforce_until = GetTickCount() + 500;
+        if (k->moving) { if (!same_size(&cur, &k->r)) keep_set(k, cur.left, cur.top, w, hh); }
+        else if (!EqualRect(&cur, &k->r)) keep_set(k, k->r.left, k->r.top, w, hh);
+        return;
+    }
+    if (same_size(&cur, &k->r)) { k->r = cur; return; }   /* just moved */
+    if (k->moving || before(k->enforce_until)) keep_set(k, cur.left, cur.top, w, hh);   /* Windows clamped it */
+    else k->r = cur;   /* the app or the user changed it some other way (snap, full screen): follow */
+}
+
+static void keep_track(HWND h)
+{
+    Keep *k;
+    DWORD pid = 0;
+    RECT r;
+    int j;
+    if (is_ours_or_shell(h) || !GetWindowRect(h, &r) || IsIconic(h) || IsZoomed(h)) return;
+    if (!(k = keep_find(h))) {
+        if (g_nkeep == MAX_KEEP) keep_prune();
+        if (g_nkeep == MAX_KEEP) { g_keep[0] = g_keep[--g_nkeep]; keep_prune(); }
+        k = &g_keep[g_nkeep++];
+    }
+    *k = (Keep){ 0 };
+    k->h = h;
+    k->r = r;
+    GetWindowThreadProcessId(h, &pid);
+    for (j = 0; j < g_nkp && g_kp[j].pid != pid; j++) {}
+    if (j == g_nkp && pid && g_nkp < MAX_KEEP_PROCS) {
+        g_kp[j].pid = pid;
+        g_kp[j].loc = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, NULL, keep_event,
+                                      pid, 0, WINEVENT_OUTOFCONTEXT);
+        g_kp[j].mv = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, NULL, keep_event,
+                                     pid, 0, WINEVENT_OUTOFCONTEXT);
+        g_nkp++;
+    }
+}
+
+static void keep_stop_all(void)
+{
+    while (g_nkp) keep_unhook(g_nkp - 1);
+    g_nkeep = 0;
 }
 
 /* ================================================================== hotkeys, startup */
@@ -2002,6 +2154,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (GetWindowRect(g_drag.h, &now) && (abs(now.right - now.left - (d.right - d.left)) > 1 ||
                                                       abs(now.bottom - now.top - (d.bottom - d.top)) > 1))
                     SetWindowPos(g_drag.h, NULL, d.left, d.top, d.right - d.left, d.bottom - d.top, BASE_FLAGS | SWP_NOSENDCHANGING);
+                if (g_drag.forced) keep_track(g_drag.h);   /* dragged below its minimum: keep that size */
             }
         }
         return 0;
@@ -2015,6 +2168,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         for (int i = HK_TILE; i <= HK_GROW; i++) UnregisterHotKey(hwnd, i);
         set_drag_unlock(FALSE);
+        keep_stop_all();
         PostQuitMessage(0);
         return 0;
     }
