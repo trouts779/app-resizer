@@ -69,7 +69,7 @@ enum {
     ID_UPD_AUTO = 170, ID_UPD_CHECK, ID_UPD_PAGE
 };
 enum { HK_TILE = 1, HK_PICK, HK_SHRINK, HK_GROW };
-enum { TIMER_DRAG = 1, TIMER_DRAG_FINAL };
+enum { TIMER_DRAG = 1, TIMER_DRAG_FINAL, TIMER_KEEP_MOVE };
 #define WM_APP_SETGRID (WM_APP + 1)   /* wParam cols, lParam rows (0 = Auto); used by tests */
 #define WM_APP_UPDATE (WM_APP + 2)    /* lParam: UpdateInfo* from the check thread */
 #define WM_APP_DOWNLOADED (WM_APP + 3) /* lParam: UpdateInfo* from the download thread */
@@ -1427,6 +1427,8 @@ typedef struct {
     DWORD fix_t0; int fixes;            /* runaway guard: an app that fights back is let go */
 } Keep;
 static Keep g_keep[MAX_KEEP]; static int g_nkeep;
+/* a title-bar drag we took over from Windows (its move loop re-applies the minimum every pixel) */
+static struct { HWND h; POINT p0; RECT r0; BOOL active; } g_kmove;
 static struct { DWORD pid; HWINEVENTHOOK loc, mv; } g_kp[MAX_KEEP_PROCS]; static int g_nkp;
 
 static BOOL before(DWORD until) { return (LONG)(until - GetTickCount()) > 0; }
@@ -1461,6 +1463,7 @@ static void keep_prune(void)
 }
 static void keep_forget(Keep *k)
 {
+    if (g_kmove.active && g_kmove.h == k->h) { g_kmove.active = FALSE; KillTimer(g_main, TIMER_KEEP_MOVE); }
     *k = g_keep[--g_nkeep];
     keep_prune();
 }
@@ -1475,6 +1478,48 @@ static void keep_set(Keep *k, int x, int y, int w, int h)
     SetWindowPos(k->h, NULL, x, y, w, h, BASE_FLAGS | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
 }
 
+/* End Windows' own move loop (WM_CANCELMODE releases its mouse capture) and move the window
+ * ourselves with the mouse, at its kept size, until the button goes up. */
+static void keep_take_move(Keep *k, const RECT *cur)
+{
+    int w = k->r.right - k->r.left, hh = k->r.bottom - k->r.top;
+    if (g_kmove.active && g_kmove.h == k->h) return;
+    g_kmove.h = k->h;
+    GetCursorPos(&g_kmove.p0);
+    g_kmove.r0 = (RECT){ cur->left, cur->top, cur->left + w, cur->top + hh };
+    if (g_kmove.p0.x < g_kmove.r0.left || g_kmove.p0.x >= g_kmove.r0.right)   /* keep the mouse on the window */
+        OffsetRect(&g_kmove.r0, g_kmove.p0.x - w / 2 - g_kmove.r0.left, 0);
+    if (g_kmove.p0.y < g_kmove.r0.top || g_kmove.p0.y >= g_kmove.r0.bottom)
+        OffsetRect(&g_kmove.r0, 0, g_kmove.p0.y - 10 - g_kmove.r0.top);
+    g_kmove.active = TRUE;
+    k->moving = TRUE;
+    SendNotifyMessageW(k->h, WM_CANCELMODE, 0, 0);
+    SetWindowPos(k->h, NULL, g_kmove.r0.left, g_kmove.r0.top, w, hh, BASE_FLAGS | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+    SetTimer(g_main, TIMER_KEEP_MOVE, 10, NULL);
+}
+
+static void keep_move_tick(void)
+{
+    POINT p;
+    RECT now, d;
+    Keep *k = g_kmove.active ? keep_find(g_kmove.h) : NULL;
+    int btn = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    if (!k || !IsWindow(g_kmove.h)) { g_kmove.active = FALSE; KillTimer(g_main, TIMER_KEEP_MOVE); return; }
+    GetCursorPos(&p);
+    d = g_kmove.r0;
+    OffsetRect(&d, p.x - g_kmove.p0.x, p.y - g_kmove.p0.y);
+    if (GetWindowRect(g_kmove.h, &now) && !EqualRect(&now, &d))
+        SetWindowPos(g_kmove.h, NULL, d.left, d.top, d.right - d.left, d.bottom - d.top,
+                     BASE_FLAGS | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+    k->r = d;
+    if (!(GetAsyncKeyState(btn) & 0x8000)) {   /* dropped */
+        g_kmove.active = FALSE;
+        KillTimer(g_main, TIMER_KEEP_MOVE);
+        k->moving = FALSE;
+        k->enforce_until = GetTickCount() + 400;
+    }
+}
+
 static void CALLBACK keep_event(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD thr, DWORD t)
 {
     (void)hk; (void)thr; (void)t;
@@ -1486,10 +1531,13 @@ static void CALLBACK keep_event(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LO
     if (ev == EVENT_SYSTEM_MOVESIZESTART) {
         POINT p;
         GetCursorPos(&p);
-        if (is_size_ht(hit_test(h, p))) k->sizing = TRUE; else k->moving = TRUE;
+        if (is_size_ht(hit_test(h, p))) k->sizing = TRUE;
+        else if (!IsZoomed(h) && !IsIconic(h) && GetWindowRect(h, &cur)) keep_take_move(k, &cur);
+        else k->moving = TRUE;   /* dragging a maximized window: Windows restores it first */
         return;
     }
     if (ev == EVENT_SYSTEM_MOVESIZEEND) {
+        if (g_kmove.active && g_kmove.h == h) return;   /* our cancel ended Windows' loop; we keep moving it */
         if (k->sizing) {   /* the user chose a new size: keep that (drag unlock may still fix it up) */
             k->sizing = FALSE;
             k->adopt_until = GetTickCount() + 400;
@@ -1505,17 +1553,19 @@ static void CALLBACK keep_event(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LO
     /* EVENT_OBJECT_LOCATIONCHANGE */
     if (IsIconic(h) || IsZoomed(h)) { k->minmax = TRUE; return; }
     if (k->sizing || !GetWindowRect(h, &cur)) return;
+    if (g_kmove.active && g_kmove.h == h) return;   /* keep_move_tick owns it */
     if (before(k->adopt_until)) { k->r = cur; return; }
     int w = k->r.right - k->r.left, hh = k->r.bottom - k->r.top;
     if (k->minmax) {   /* back from maximized or minimized: same size, same place as before */
         k->minmax = FALSE;
         k->enforce_until = GetTickCount() + 500;
-        if (k->moving) { if (!same_size(&cur, &k->r)) keep_set(k, cur.left, cur.top, w, hh); }
+        if (k->moving) { if (!same_size(&cur, &k->r)) keep_take_move(k, &cur); }
         else if (!EqualRect(&cur, &k->r)) keep_set(k, k->r.left, k->r.top, w, hh);
         return;
     }
     if (same_size(&cur, &k->r)) { k->r = cur; return; }   /* just moved */
-    if (k->moving || before(k->enforce_until)) keep_set(k, cur.left, cur.top, w, hh);   /* Windows clamped it */
+    if (k->moving) keep_take_move(k, &cur);
+    else if (before(k->enforce_until)) keep_set(k, cur.left, cur.top, w, hh);   /* Windows clamped it */
     else k->r = cur;   /* the app or the user changed it some other way (snap, full screen): follow */
 }
 
@@ -1548,6 +1598,8 @@ static void keep_track(HWND h)
 
 static void keep_stop_all(void)
 {
+    g_kmove.active = FALSE;
+    KillTimer(g_main, TIMER_KEEP_MOVE);
     while (g_nkp) keep_unhook(g_nkp - 1);
     g_nkeep = 0;
 }
@@ -2147,6 +2199,8 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == TIMER_DRAG) {
             int btn = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
             if (GetAsyncKeyState(btn) & 0x8000) drag_apply();
+        } else if (wp == TIMER_KEEP_MOVE) {
+            keep_move_tick();
         } else if (wp == TIMER_DRAG_FINAL) {
             KillTimer(hwnd, TIMER_DRAG_FINAL);
             if (g_drag.have_last && IsWindow(g_drag.h)) {
