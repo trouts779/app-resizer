@@ -123,6 +123,9 @@ static int g_cols = 3, g_rows = 2;     /* chosen grid when not Auto */
 static int g_hc, g_hr;                 /* hovered picker cell (1-based), 0 = none */
 static int g_pc = 3, g_pr = 2;         /* grid the preview shows */
 static int g_app_count;
+static HWND g_cell_h[64];               /* the app's window sitting in each preview cell, if any */
+static BOOL g_any_placed;               /* at least one app window sits in a cell */
+static int g_swap_sel = -1;             /* preview cell picked for a swap, -1 = none */
 
 static wchar_t g_status[512] = L"Ready.";
 static wchar_t g_pick_label[64] = L"Auto";
@@ -149,6 +152,8 @@ static void keep_track(HWND h);
 static void hint_show(HWND below, const RECT *r, const wchar_t *label);
 static void hint_hide(void);
 static void swap_pick_cancel(void);
+static void swap_cancel_sel(void);
+static BOOL center_in(Rc r, Rc a);
 static void do_swap_hotkey(void);
 
 static const COLORREF ACCENTS[6] = {
@@ -826,6 +831,22 @@ static void recount(void)
     for (int i = 0; i < g_ncache; i++) if (app[0] && lstrcmpiW(g_cache[i].proc, app) == 0) g_app_count++;
 }
 
+/* which of the app's windows sits in which cell of the grid the preview shows (by its centre) */
+static void map_cells(const Rc *cells, int n)
+{
+    wchar_t app[MAX_PATH];
+    get_text(ID_APP, app, MAX_PATH);
+    normalise_app(app);
+    memset(g_cell_h, 0, sizeof g_cell_h);
+    g_any_placed = FALSE;
+    for (int i = 0; i < g_ncache && app[0]; i++) {
+        if (lstrcmpiW(g_cache[i].proc, app) || IsIconic(g_cache[i].hwnd)) continue;
+        for (int j = 0; j < n && j < 64; j++)
+            if (!g_cell_h[j] && center_in(g_cache[i].rect, cells[j])) { g_cell_h[j] = g_cache[i].hwnd; g_any_placed = TRUE; break; }
+    }
+    if (g_swap_sel >= n || (g_swap_sel >= 0 && !g_cell_h[g_swap_sel])) { g_swap_sel = -1; hint_hide(); }
+}
+
 static void update_preview(void)
 {
     wchar_t app[MAX_PATH];
@@ -845,9 +866,14 @@ static void update_preview(void)
 
     int n = cell_rects(area, g_pc, g_pr, gap, cells, 64);
     int cw = n ? cells[0].w : 0, ch = n ? cells[0].h : 0, total = g_pc * g_pr;
+    map_cells(cells, n);
     if (!n) swprintf(g_caption, 256, L"That gap is too big for %d " TIMES L" %d on this screen.", g_pc, g_pr);
     else if (g_hc > 0)
         swprintf(g_caption, 256, L"Click to use %d " TIMES L" %d: each window %d " TIMES L" %d px.", g_pc, g_pr, cw, ch);
+    else if (g_swap_sel >= 0)
+        swprintf(g_caption, 256, L"Window %d picked. Click another spot to swap, or the same one to cancel.", g_swap_sel + 1);
+    else if (g_any_placed)
+        swprintf(g_caption, 256, L"To swap two windows, click one numbered spot, then another.");
     else if (g_app_count == 0)
         swprintf(g_caption, 256, L"No %ls windows open yet. Each would be %d " TIMES L" %d px.",
                  app[0] ? app : L"app", cw, ch);
@@ -884,7 +910,8 @@ static void draw_picker(HDC dc, RECT r)
     }
 }
 
-static void draw_preview(HDC dc, RECT r)
+/* the preview's cells in client coordinates; returns how many */
+static int preview_cells(RECT r, RECT *out, RECT *screen, RECT *desk)
 {
     int scr = current_screen();
     Mon *m = &g_mons[scr];
@@ -894,26 +921,41 @@ static void draw_preview(HDC dc, RECT r)
     if ((double)rh / m->bounds.h < sc) sc = (double)rh / m->bounds.h;
     int mw = (int)(m->bounds.w * sc), mh = (int)(m->bounds.h * sc);
     int ox = r.left + (rw - mw) / 2, oy = r.top + (rh - mh) / 2;
-    RECT scr_r = { ox, oy, ox + mw, oy + mh };
     if (gap < 0) gap = 0;
-    aa_rrect(dc, scr_r, S(6), T.taskbar, T.taskbar, T.card);
-    {   /* desktop = the tiling area; what is left of the screen shows as the taskbar */
-        RECT a = { ox + (int)((area.x - m->bounds.x) * sc), oy + (int)((area.y - m->bounds.y) * sc), 0, 0 };
-        a.right = ox + (int)((area.x + area.w - m->bounds.x) * sc);
-        a.bottom = oy + (int)((area.y + area.h - m->bounds.y) * sc);
-        aa_rrect(dc, a, S(5), T.desk, T.desk, T.taskbar);
+    if (screen) *screen = (RECT){ ox, oy, ox + mw, oy + mh };
+    if (desk) {   /* desktop = the tiling area; what is left of the screen shows as the taskbar */
+        desk->left = ox + (int)((area.x - m->bounds.x) * sc);
+        desk->top = oy + (int)((area.y - m->bounds.y) * sc);
+        desk->right = ox + (int)((area.x + area.w - m->bounds.x) * sc);
+        desk->bottom = oy + (int)((area.y + area.h - m->bounds.y) * sc);
     }
     int n = cell_rects(area, g_pc, g_pr, gap, cells, 64), in = S(2) > 1 ? S(2) : 1;
     for (int i = 0; i < n; i++) {
-        RECT c = { ox + (int)((cells[i].x - m->bounds.x) * sc) + in, oy + (int)((cells[i].y - m->bounds.y) * sc) + in, 0, 0 };
-        c.right = ox + (int)((cells[i].x + cells[i].w - m->bounds.x) * sc) - in;
-        c.bottom = oy + (int)((cells[i].y + cells[i].h - m->bounds.y) * sc) - in;
-        BOOL filled = i < g_app_count;
-        aa_rrect(dc, c, S(3), filled ? T.accent : T.cellEmpty, filled ? T.accent : T.cellLine, T.desk);
-        if (c.bottom - c.top >= S(12) && c.right - c.left >= S(14)) {
+        out[i].left = ox + (int)((cells[i].x - m->bounds.x) * sc) + in;
+        out[i].top = oy + (int)((cells[i].y - m->bounds.y) * sc) + in;
+        out[i].right = ox + (int)((cells[i].x + cells[i].w - m->bounds.x) * sc) - in;
+        out[i].bottom = oy + (int)((cells[i].y + cells[i].h - m->bounds.y) * sc) - in;
+    }
+    return n;
+}
+
+static void draw_preview(HDC dc, RECT r)
+{
+    RECT scr_r, a, c[64];
+    int n = preview_cells(r, c, &scr_r, &a);
+    aa_rrect(dc, scr_r, S(6), T.taskbar, T.taskbar, T.card);
+    aa_rrect(dc, a, S(5), T.desk, T.desk, T.taskbar);
+    for (int i = 0; i < n; i++) {
+        /* tiled: the cells that hold a window; not tiled yet: how many would fill */
+        BOOL filled = g_any_placed ? g_cell_h[i] != NULL : i < g_app_count;
+        BOOL sel = i == g_swap_sel;
+        COLORREF fill = sel ? T.accentText : filled ? T.accent : T.cellEmpty;
+        aa_rrect(dc, c[i], S(3), fill, sel || filled ? T.accent : T.cellLine, T.desk);
+        if (c[i].bottom - c[i].top >= S(12) && c[i].right - c[i].left >= S(14)) {
             wchar_t num[8];
             swprintf(num, 8, L"%d", i + 1);
-            text(dc, num, c, g_font_small, filled ? T.accentText : T.sub, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            text(dc, num, c[i], sel ? g_font_bold : g_font_small, sel ? T.accent : filled ? T.accentText : T.sub,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
     }
 }
@@ -1230,6 +1272,7 @@ static void do_tile(BOOL only_app)
     BOOL borderless = checked(ID_BORDERLESS);
 
     save_settings();
+    swap_cancel_sel();
     get_text(ID_APP, app, MAX_PATH);
     normalise_app(app);
     gap = get_int(ID_GAP, 0);
@@ -1724,7 +1767,7 @@ static void swap_windows(HWND a, HWND b)
         keep_track(w[i]);
         if ((k = keep_find(w[i]))) { k->r = to; k->enforce_until = GetTickCount() + 500; }
         SetWindowPos(w[i], NULL, to.left, to.top, to.right - to.left, to.bottom - to.top,
-                     BASE_FLAGS | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+                     BASE_FLAGS | SWP_NOSENDCHANGING | (IsHungAppWindow(w[i]) ? SWP_ASYNCWINDOWPOS : 0));
     }
 }
 
@@ -2196,6 +2239,73 @@ static void on_command(int id, int code)
     }
 }
 
+/* ================================================================== swap from the preview */
+static int preview_hit(int x, int y)
+{
+    RECT c[64], r = srect(find_id(ID_PREVIEW));
+    POINT p = { x, y };
+    int n;
+    if (g_page != P_GRID || g_hc > 0 || !PtInRect(&r, p)) return -1;
+    n = preview_cells(r, c, NULL, NULL);
+    for (int i = 0; i < n; i++) if (PtInRect(&c[i], p)) return i;
+    return -1;
+}
+
+static void swap_cancel_sel(void)
+{
+    if (g_swap_sel < 0) return;
+    g_swap_sel = -1;
+    hint_hide();
+}
+
+/* first click picks the window in a spot, second click swaps it with the window in the other spot
+ * (or moves it there if that spot is empty) */
+static void preview_click(int i)
+{
+    Rc cells[64], area;
+    int scr = current_screen(), gap = get_int(ID_GAP, 0), n;
+    RECT wr;
+    const wchar_t *note;
+    BOOL borderless = checked(ID_BORDERLESS);
+    if (gap < 0) gap = 0;
+    load_monitors();
+    area = tile_area(scr);
+    n = cell_rects(area, g_pc, g_pr, gap, cells, 64);
+    g_ncache = list_windows(g_cache, MAX_WINS);   /* where the windows are right now */
+    recount();
+    map_cells(cells, n);
+    if (i >= n) return;
+    if (g_swap_sel < 0) {
+        if (!g_cell_h[i]) {
+            status(g_any_placed ? L"Spot %d is empty. Click a spot that has a window." :
+                                  L"Tile the windows first, then click two spots to swap them.", i + 1);
+        } else {
+            g_swap_sel = i;
+            if (GetWindowRect(g_cell_h[i], &wr)) {
+                wchar_t lbl[32];
+                swprintf(lbl, 32, L"Window %d", i + 1);
+                hint_show(NULL, &wr, lbl);
+            }
+            status(L"Window %d picked. Click the spot to swap it with.", i + 1);
+        }
+    } else if (i == g_swap_sel) {
+        swap_cancel_sel();
+        status(L"Swap cancelled.");
+    } else {
+        int from = g_swap_sel;
+        HWND a = g_cell_h[from], b = g_cell_h[i];
+        BOOL ok;
+        swap_cancel_sel();
+        swap_pick_cancel();
+        ok = force_resize(a, cells[i].x, cells[i].y, cells[i].w, cells[i].h, borderless, TRUE, 0, &note);
+        if (b) ok = force_resize(b, cells[from].x, cells[from].y, cells[from].w, cells[from].h, borderless, TRUE, 0, &note) && ok;
+        if (b) status(ok ? L"Swapped windows %d and %d." : L"Swapped windows %d and %d, but one didn't fit its spot exactly.", from + 1, i + 1);
+        else status(L"Moved window %d to spot %d.", from + 1, i + 1);
+        g_ncache = list_windows(g_cache, MAX_WINS);
+    }
+    update_preview();
+}
+
 /* ================================================================== window procs */
 static BOOL in_picker(int x, int y, int *col, int *row)
 {
@@ -2320,8 +2430,11 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_hc) { g_hc = g_hr = 0; update_preview(); }
         return 0;
     case WM_LBUTTONDOWN: {
-        int col, row;
-        if (in_picker(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &col, &row)) {
+        int col, row, cell;
+        if (hwnd == g_main && (cell = preview_hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) >= 0) {
+            preview_click(cell);
+        } else if (in_picker(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &col, &row)) {
+            swap_cancel_sel();
             g_auto = FALSE; g_cols = col; g_rows = row;
             update_preview();
             save_settings();
@@ -2334,7 +2447,10 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         int col, row;
         GetCursorPos(&p);
         ScreenToClient(hwnd, &p);
-        if (LOWORD(lp) == HTCLIENT && in_picker(p.x, p.y, &col, &row)) { SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND)); return TRUE; }
+        if (LOWORD(lp) == HTCLIENT && (in_picker(p.x, p.y, &col, &row) || (hwnd == g_main && preview_hit(p.x, p.y) >= 0))) {
+            SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND));
+            return TRUE;
+        }
         break;
     }
     case WM_APP_UPDATE: on_update_info((UpdateInfo *)lp); return 0;
@@ -2344,6 +2460,9 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else { g_auto = FALSE; g_cols = (int)wp; g_rows = (int)lp; }
         update_preview();
         return 0;
+    case WM_ACTIVATE:   /* coming back to App Resizer: show where the windows are now */
+        if (LOWORD(wp) != WA_INACTIVE && g_page == P_GRID) { g_ncache = list_windows(g_cache, MAX_WINS); recount(); update_preview(); }
+        break;
     case WM_HOTKEY:
         switch ((int)wp) {
         case HK_TILE: do_tile(TRUE); break;

@@ -18,7 +18,7 @@ App Resizer updates itself, so you only download it once.
 1. Pick the app (for Roblox: `RobloxPlayerBeta.exe`).
 2. Hover over the squares to preview a layout, click to choose it, or press **Auto**.
 3. Click **Tile this app** or press **Ctrl+Alt+T**.
-4. To swap two spots, drag a tiled window by its title bar and drop it on another one. Hold Shift to just move it instead.
+4. To swap two windows, click a numbered spot in the preview, then another spot. You can also drag a tiled window by its title bar onto another one (hold Shift to just move it).
 
 **Resize tab**
 - Pick a window, type a size and click **Apply size**. It can go smaller than the app normally allows.
