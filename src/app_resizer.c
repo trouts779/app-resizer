@@ -76,9 +76,11 @@ enum { TIMER_DRAG = 1, TIMER_DRAG_FINAL, TIMER_KEEP_MOVE, TIMER_SWAP_PICK };
 #define WM_APP_DOWNLOADED (WM_APP + 3) /* lParam: UpdateInfo* from the download thread */
 
 /* control kinds */
-enum { K_CARD, K_HEADER, K_TITLE, K_TEXT, K_SUB, K_DYN, K_DYNSUB, K_STATUS,
-       K_EDIT, K_COMBO, K_COMBO_EDIT, K_BTN, K_PRIMARY, K_SEG, K_TOGGLE, K_SWATCH,
+enum { K_CARD, K_HEADER, K_TITLE, K_TEXT, K_SUB, K_DYN, K_DYNSUB, K_STATUS, K_TRACK, K_KEYS,
+       K_EDIT, K_COMBO, K_COMBO_EDIT, K_BTN, K_PRIMARY, K_SEG, K_TAB, K_GHOST, K_TOGGLE, K_SWATCH,
        K_PICKER, K_PREVIEW };
+#define PICK_CELL 18   /* grid picker cell and gap, 96-dpi px */
+#define PICK_GAP 3
 enum { P_ALL = 0, P_GRID = 1, P_RESIZE = 2 };
 
 /* ------------------------------------------------------------------ types */
@@ -95,14 +97,14 @@ typedef struct {
 } Ctl;
 
 typedef struct {
-    COLORREF bg, card, border, text, sub, btn, btnHover, btnDown, edit, editBorder,
-             toggleOff, desk, taskbar, cellEmpty, cellLine, accent, accentHover, accentText;
+    COLORREF bg, card, border, text, sub, btn, btnHover, btnDown, btnLine, edit, editBorder,
+             toggleOff, desk, taskbar, cellEmpty, cellLine, track, tabSel, chip, accent, accentHover, accentText;
 } Theme;
 
 /* ------------------------------------------------------------------ state */
 static HINSTANCE g_inst;
 static HWND g_main, g_settings;
-static HFONT g_font, g_font_bold, g_font_title, g_font_small;
+static HFONT g_font, g_font_bold, g_font_title, g_font_small, g_font_icon;
 static int g_font_h = 16;
 static UINT g_dpi = 96;
 static Theme T;
@@ -173,105 +175,124 @@ static const COLORREF ACCENTS[6] = {
 /* ------------------------------------------------------------------ layout table */
 static Ctl g_ctl[] = {
     /* main window, header */
-    { ID_NONE, K_HEADER, 0, P_ALL, 0, APP_TITLE, 20, 12, 150, 28 },
-    { ID_NAV_GRID, K_SEG, 0, P_ALL, 0, L"Grid", 178, 12, 92, 28 },
-    { ID_NAV_RESIZE, K_SEG, 0, P_ALL, 0, L"Resize", 274, 12, 92, 28 },
-    { ID_SETTINGS_BTN, K_BTN, 0, P_ALL, 0, L"Settings", 424, 12, 100, 28 },
+    { ID_NONE, K_HEADER, 0, P_ALL, 0, APP_TITLE, 20, 14, 200, 32 },
+    { ID_NONE, K_TRACK, 0, P_ALL, 0, NULL, 272, 14, 164, 32 },
+    { ID_NAV_GRID, K_TAB, 0, P_ALL, 0, L"Grid", 275, 17, 78, 26 },
+    { ID_NAV_RESIZE, K_TAB, 0, P_ALL, 0, L"Resize", 355, 17, 78, 26 },
+    { ID_SETTINGS_BTN, K_GHOST, 0, P_ALL, 0, L"\xE713\tSettings", 444, 14, 100, 32 },
 
-    /* grid page */
-    { ID_NONE, K_CARD, 0, P_GRID, 0, NULL, 16, 52, 508, 460 },
-    { ID_NONE, K_TITLE, 0, P_GRID, 1, L"Tile windows in a grid", 32, 64, 300, 20 },
-    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"App", 32, 96, 46, 20 },
-    { ID_APP, K_COMBO_EDIT, 0, P_GRID, 1, NULL, 84, 92, 314, 300 },
-    { ID_APP_REFRESH, K_BTN, 0, P_GRID, 1, L"Refresh", 406, 91, 102, 27 },
-    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"Screen", 32, 130, 50, 20 },
-    { ID_SCREEN, K_COMBO, 0, P_GRID, 1, NULL, 84, 126, 200, 200 },
-    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"Gap", 304, 130, 30, 20 },
-    { ID_GAP, K_EDIT, 0, P_GRID, 1, NULL, 338, 125, 56, 27 },
-    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"px", 402, 130, 30, 20 },
-    { ID_PICKER, K_PICKER, 0, P_GRID, 1, NULL, 32, 166, 181, 135 },
-    { ID_PREVIEW, K_PREVIEW, 0, P_GRID, 1, NULL, 232, 166, 276, 135 },
-    { ID_AUTO, K_SEG, 0, P_GRID, 1, L"Auto", 32, 309, 72, 26 },
-    { ID_NONE, K_DYN, 0, P_GRID, 1, g_pick_label, 112, 312, 112, 20 },
-    { ID_NONE, K_DYNSUB, 0, P_GRID, 1, g_caption, 232, 306, 276, 34 },
-    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"Size", 32, 351, 40, 20 },
-    { ID_SZ_FIT, K_SEG, 0, P_GRID, 1, L"Fit screen", 74, 346, 88, 26 },
-    { ID_SZ_SMALL, K_SEG, 0, P_GRID, 1, L"Small", 166, 346, 62, 26 },
-    { ID_SZ_SMALLER, K_SEG, 0, P_GRID, 1, L"Smaller", 232, 346, 72, 26 },
-    { ID_SZ_CUSTOM, K_SEG, 0, P_GRID, 1, L"Custom", 308, 346, 70, 26 },
-    { ID_CW, K_EDIT, 0, P_GRID, 1, NULL, 384, 345, 52, 27 },
-    { ID_NONE, K_TEXT, 0, P_GRID, 1, TIMES, 441, 351, 12, 20 },
-    { ID_CH, K_EDIT, 0, P_GRID, 1, NULL, 456, 345, 52, 27 },
-    { ID_BORDERLESS, K_TOGGLE, 0, P_GRID, 1, L"Hide title bars", 32, 380, 230, 24 },
-    { ID_TASKBAR, K_TOGGLE, 0, P_GRID, 1, L"Keep the taskbar visible", 276, 380, 232, 24 },
-    { ID_169, K_TOGGLE, 0, P_GRID, 1, L"Auto prefers 16:9 cells (games)", 32, 408, 300, 24 },
-    { ID_SWAP, K_TOGGLE, 0, P_GRID, 1, L"Swap spots: drop a tiled window onto another (hold Shift to just move)", 32, 436, 476, 24 },
-    { ID_TILE_APP, K_PRIMARY, 0, P_GRID, 1, L"Tile this app   (Ctrl+Alt+T)", 32, 468, 206, 32 },
-    { ID_TILE_ALL, K_BTN, 0, P_GRID, 1, L"Tile all on screen", 246, 468, 140, 32 },
-    { ID_BORDERS_BACK, K_BTN, 0, P_GRID, 1, L"Borders back", 394, 468, 114, 32 },
+    /* grid page: which windows */
+    { ID_NONE, K_CARD, 0, P_GRID, 0, NULL, 16, 60, 528, 126 },
+    { ID_NONE, K_TITLE, 0, P_GRID, 1, L"Windows to tile", 32, 72, 300, 20 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"App", 32, 102, 60, 32 },
+    { ID_APP, K_COMBO_EDIT, 0, P_GRID, 1, NULL, 96, 102, 340, 300 },
+    { ID_APP_REFRESH, K_BTN, 0, P_GRID, 1, L"Refresh", 444, 102, 84, 32 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"Screen", 32, 142, 60, 32 },
+    { ID_SCREEN, K_COMBO, 0, P_GRID, 1, NULL, 96, 142, 228, 200 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"Gap", 340, 142, 34, 32 },
+    { ID_GAP, K_EDIT, 0, P_GRID, 1, NULL, 376, 142, 60, 32 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"px", 444, 142, 30, 32 },
+
+    /* grid page: layout */
+    { ID_NONE, K_CARD, 0, P_GRID, 0, NULL, 16, 198, 528, 278 },
+    { ID_NONE, K_TITLE, 0, P_GRID, 1, L"Grid", 32, 210, 60, 20 },
+    { ID_NONE, K_DYN, 0, P_GRID, 1, g_pick_label, 216, 210, 312, 20 },
+    { ID_PICKER, K_PICKER, 0, P_GRID, 1, NULL, 32, 240, 8 * PICK_CELL + 7 * PICK_GAP, 6 * PICK_CELL + 5 * PICK_GAP },
+    { ID_AUTO, K_SEG, 0, P_GRID, 1, L"Auto", 32, 376, 70, 28 },
+    { ID_NONE, K_SUB, 0, P_GRID, 1, L"or pick a size above", 108, 382, 100, 20 },
+    { ID_PREVIEW, K_PREVIEW, 0, P_GRID, 1, NULL, 216, 240, 312, 140 },
+    { ID_NONE, K_DYNSUB, 0, P_GRID, 1, g_caption, 216, 386, 312, 34 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"Size", 32, 430, 60, 32 },
+    { ID_NONE, K_TRACK, 0, P_GRID, 1, NULL, 96, 430, 288, 32 },
+    { ID_SZ_FIT, K_TAB, 0, P_GRID, 1, L"Fit screen", 99, 433, 80, 26 },
+    { ID_SZ_SMALL, K_TAB, 0, P_GRID, 1, L"Small", 179, 433, 62, 26 },
+    { ID_SZ_SMALLER, K_TAB, 0, P_GRID, 1, L"Smaller", 241, 433, 70, 26 },
+    { ID_SZ_CUSTOM, K_TAB, 0, P_GRID, 1, L"Custom", 311, 433, 70, 26 },
+    { ID_CW, K_EDIT, 0, P_GRID, 1, NULL, 394, 430, 60, 32 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, TIMES, 457, 430, 10, 32 },
+    { ID_CH, K_EDIT, 0, P_GRID, 1, NULL, 468, 430, 60, 32 },
+
+    /* grid page: options */
+    { ID_NONE, K_CARD, 0, P_GRID, 0, NULL, 16, 488, 528, 76 },
+    { ID_BORDERLESS, K_TOGGLE, 0, P_GRID, 1, L"Hide title bars", 32, 498, 240, 28 },
+    { ID_TASKBAR, K_TOGGLE, 0, P_GRID, 1, L"Keep the taskbar visible", 288, 498, 240, 28 },
+    { ID_169, K_TOGGLE, 0, P_GRID, 1, L"Auto prefers 16:9 (games)", 32, 528, 240, 28 },
+    { ID_SWAP, K_TOGGLE, 0, P_GRID, 1, L"Drop on a window to swap", 288, 528, 240, 28 },
+
+    { ID_TILE_APP, K_PRIMARY, 0, P_GRID, 0, L"Tile this app\tCtrl+Alt+T", 16, 578, 228, 36 },
+    { ID_TILE_ALL, K_BTN, 0, P_GRID, 0, L"Tile all on screen", 252, 578, 150, 36 },
+    { ID_BORDERS_BACK, K_BTN, 0, P_GRID, 0, L"Borders back", 410, 578, 134, 36 },
 
     /* resize page */
-    { ID_NONE, K_CARD, 0, P_RESIZE, 0, NULL, 16, 52, 508, 196 },
-    { ID_NONE, K_TITLE, 0, P_RESIZE, 1, L"Resize one window", 32, 64, 300, 20 },
-    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Window", 32, 96, 50, 20 },
-    { ID_WIN, K_COMBO, 0, P_RESIZE, 1, NULL, 84, 92, 314, 300 },
-    { ID_WIN_REFRESH, K_BTN, 0, P_RESIZE, 1, L"Refresh", 406, 91, 102, 27 },
-    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Width", 32, 130, 44, 20 },
-    { ID_W, K_EDIT, 0, P_RESIZE, 1, NULL, 84, 125, 64, 27 },
-    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Height", 156, 130, 44, 20 },
-    { ID_H, K_EDIT, 0, P_RESIZE, 1, NULL, 202, 125, 64, 27 },
-    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"X", 278, 130, 12, 20 },
-    { ID_X, K_EDIT, 0, P_RESIZE, 1, NULL, 294, 125, 60, 27 },
-    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Y", 364, 130, 12, 20 },
-    { ID_Y, K_EDIT, 0, P_RESIZE, 1, NULL, 380, 125, 60, 27 },
-    { ID_READ, K_BTN, 0, P_RESIZE, 1, L"Current", 448, 125, 60, 27 },
-    { ID_ONE_BORDERLESS, K_TOGGLE, 0, P_RESIZE, 1, L"Hide its title bar and borders", 32, 164, 300, 24 },
-    { ID_APPLY, K_PRIMARY, 0, P_RESIZE, 1, L"Apply size", 32, 200, 140, 32 },
-    { ID_ONE_BORDER_BACK, K_BTN, 0, P_RESIZE, 1, L"Borders back", 180, 200, 120, 32 },
+    { ID_NONE, K_CARD, 0, P_RESIZE, 0, NULL, 16, 60, 528, 246 },
+    { ID_NONE, K_TITLE, 0, P_RESIZE, 1, L"Resize one window", 32, 72, 300, 20 },
+    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Window", 32, 102, 60, 32 },
+    { ID_WIN, K_COMBO, 0, P_RESIZE, 1, NULL, 96, 102, 340, 300 },
+    { ID_WIN_REFRESH, K_BTN, 0, P_RESIZE, 1, L"Refresh", 444, 102, 84, 32 },
+    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Width", 32, 142, 60, 32 },
+    { ID_W, K_EDIT, 0, P_RESIZE, 1, NULL, 96, 142, 80, 32 },
+    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Height", 194, 142, 50, 32 },
+    { ID_H, K_EDIT, 0, P_RESIZE, 1, NULL, 248, 142, 80, 32 },
+    { ID_READ, K_BTN, 0, P_RESIZE, 1, L"Use current", 418, 142, 110, 32 },
+    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"X", 32, 182, 60, 32 },
+    { ID_X, K_EDIT, 0, P_RESIZE, 1, NULL, 96, 182, 80, 32 },
+    { ID_NONE, K_TEXT, 0, P_RESIZE, 1, L"Y", 194, 182, 50, 32 },
+    { ID_Y, K_EDIT, 0, P_RESIZE, 1, NULL, 248, 182, 80, 32 },
+    { ID_ONE_BORDERLESS, K_TOGGLE, 0, P_RESIZE, 1, L"Hide its title bar and borders", 32, 222, 400, 28 },
+    { ID_APPLY, K_PRIMARY, 0, P_RESIZE, 1, L"Apply size", 32, 258, 120, 32 },
+    { ID_ONE_BORDER_BACK, K_BTN, 0, P_RESIZE, 1, L"Borders back", 160, 258, 120, 32 },
 
-    { ID_NONE, K_CARD, 0, P_RESIZE, 0, NULL, 16, 260, 508, 178 },
-    { ID_NONE, K_TITLE, 0, P_RESIZE, 1, L"Drag past the size limit", 32, 272, 400, 20 },
-    { ID_DRAG_UNLOCK, K_TOGGLE, 0, P_RESIZE, 1, L"Unlock size limits when I drag a window's edge", 32, 300, 476, 24 },
+    { ID_NONE, K_CARD, 0, P_RESIZE, 0, NULL, 16, 318, 528, 136 },
+    { ID_NONE, K_TITLE, 0, P_RESIZE, 1, L"Drag past the size limit", 32, 330, 400, 20 },
+    { ID_DRAG_UNLOCK, K_TOGGLE, 0, P_RESIZE, 1, L"Unlock size limits when I drag a window's edge", 32, 356, 496, 28 },
     { ID_NONE, K_SUB, 0, P_RESIZE, 1,
       L"Drag the edge of any window and it keeps following your mouse below the app's own minimum size. "
       L"App Resizer only listens for the start and end of a drag (the same signal screen readers use). "
-      L"Nothing is injected into the app.", 32, 328, 476, 50 },
-    { ID_NONE, K_SUB, 0, P_RESIZE, 1,
-      L"Hotkeys from anywhere:  Ctrl+Alt+T tile the app  " DOT L"  Ctrl+Alt+P pick the window under the mouse  "
-      DOT L"  Ctrl+Alt+Up / Down grow or shrink it by 10%  " DOT L"  Ctrl+Alt+S over one window, then over another: "
-      L"swap them", 32, 380, 476, 54 },
+      L"Nothing is injected into the app.", 32, 390, 496, 50 },
 
-    { ID_NONE, K_STATUS, 0, P_ALL, 0, g_status, 20, 520, 500, 32 },
+    { ID_NONE, K_CARD, 0, P_RESIZE, 0, NULL, 16, 466, 528, 148 },
+    { ID_NONE, K_TITLE, 0, P_RESIZE, 1, L"Hotkeys (work from any app)", 32, 478, 400, 20 },
+    { ID_NONE, K_KEYS, 0, P_RESIZE, 1,
+      L"Ctrl+Alt+T\tTile the chosen app\n"
+      L"Ctrl+Alt+P\tPick the window under the mouse\n"
+      L"Ctrl+Alt+Up / Down\tGrow or shrink it by 10%\n"
+      L"Ctrl+Alt+S\tOver one window, then another: swap them", 32, 504, 496, 104 },
+
+    { ID_NONE, K_STATUS, 0, P_ALL, 0, g_status, 0, 628, 560, 36 },
 
     /* settings window */
-    { ID_NONE, K_HEADER, 1, P_ALL, 0, L"Settings", 20, 12, 200, 28 },
-    { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 50, 348, 238 },
-    { ID_NONE, K_TITLE, 1, P_ALL, 1, L"Theme", 32, 62, 200, 20 },
-    { ID_TH_SYS, K_SEG, 1, P_ALL, 1, L"System", 32, 86, 100, 28 },
-    { ID_TH_LIGHT, K_SEG, 1, P_ALL, 1, L"Light", 138, 86, 100, 28 },
-    { ID_TH_DARK, K_SEG, 1, P_ALL, 1, L"Dark", 244, 86, 104, 28 },
-    { ID_NONE, K_TITLE, 1, P_ALL, 1, L"Accent colour", 32, 126, 200, 20 },
-    { ID_ACC0, K_SWATCH, 1, P_ALL, 1, L"Blue", 32, 150, 30, 30 },
-    { ID_ACC1, K_SWATCH, 1, P_ALL, 1, L"Purple", 70, 150, 30, 30 },
-    { ID_ACC2, K_SWATCH, 1, P_ALL, 1, L"Green", 108, 150, 30, 30 },
-    { ID_ACC3, K_SWATCH, 1, P_ALL, 1, L"Orange", 146, 150, 30, 30 },
-    { ID_ACC4, K_SWATCH, 1, P_ALL, 1, L"Pink", 184, 150, 30, 30 },
-    { ID_ACC5, K_SWATCH, 1, P_ALL, 1, L"Red", 222, 150, 30, 30 },
-    { ID_TOPMOST, K_TOGGLE, 1, P_ALL, 1, L"Keep App Resizer on top", 32, 196, 316, 24 },
-    { ID_STARTUP, K_TOGGLE, 1, P_ALL, 1, L"Start with Windows (minimised)", 32, 224, 316, 24 },
-    { ID_HOTKEYS, K_TOGGLE, 1, P_ALL, 1, L"Global hotkeys (Ctrl+Alt+T, P, S, Up, Down)", 32, 252, 316, 24 },
-    { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 300, 348, 124 },
-    { ID_NONE, K_TITLE, 1, P_ALL, 1, g_upd_title, 32, 312, 316, 20 },
-    { ID_UPD_AUTO, K_TOGGLE, 1, P_ALL, 1, L"Check for updates when App Resizer starts", 32, 338, 316, 24 },
-    { ID_UPD_CHECK, K_BTN, 1, P_ALL, 1, L"Check now", 32, 372, 100, 28 },
-    { ID_UPD_PAGE, K_BTN, 1, P_ALL, 1, L"Release notes", 140, 372, 110, 28 },
-    { ID_NONE, K_SUB, 1, P_ALL, 1, g_upd_status, 32, 404, 316, 16 },
-    { ID_OPEN_FOLDER, K_BTN, 1, P_ALL, 0, L"Open settings folder", 16, 438, 170, 32 },
-    { ID_DONE, K_PRIMARY, 1, P_ALL, 0, L"Done", 264, 438, 100, 32 },
+    { ID_NONE, K_HEADER, 1, P_ALL, 0, L"Settings", 20, 14, 200, 32 },
+    { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 60, 368, 126 },
+    { ID_NONE, K_TITLE, 1, P_ALL, 1, L"Appearance", 32, 72, 200, 20 },
+    { ID_NONE, K_TEXT, 1, P_ALL, 1, L"Theme", 32, 100, 80, 32 },
+    { ID_NONE, K_TRACK, 1, P_ALL, 1, NULL, 112, 100, 256, 32 },
+    { ID_TH_SYS, K_TAB, 1, P_ALL, 1, L"System", 115, 103, 84, 26 },
+    { ID_TH_LIGHT, K_TAB, 1, P_ALL, 1, L"Light", 199, 103, 84, 26 },
+    { ID_TH_DARK, K_TAB, 1, P_ALL, 1, L"Dark", 283, 103, 82, 26 },
+    { ID_NONE, K_TEXT, 1, P_ALL, 1, L"Accent", 32, 142, 80, 32 },
+    { ID_ACC0, K_SWATCH, 1, P_ALL, 1, L"Blue", 110, 143, 30, 30 },
+    { ID_ACC1, K_SWATCH, 1, P_ALL, 1, L"Purple", 146, 143, 30, 30 },
+    { ID_ACC2, K_SWATCH, 1, P_ALL, 1, L"Green", 182, 143, 30, 30 },
+    { ID_ACC3, K_SWATCH, 1, P_ALL, 1, L"Orange", 218, 143, 30, 30 },
+    { ID_ACC4, K_SWATCH, 1, P_ALL, 1, L"Pink", 254, 143, 30, 30 },
+    { ID_ACC5, K_SWATCH, 1, P_ALL, 1, L"Red", 290, 143, 30, 30 },
+    { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 198, 368, 132 },
+    { ID_NONE, K_TITLE, 1, P_ALL, 1, L"Behaviour", 32, 210, 200, 20 },
+    { ID_TOPMOST, K_TOGGLE, 1, P_ALL, 1, L"Keep App Resizer on top", 32, 236, 336, 28 },
+    { ID_STARTUP, K_TOGGLE, 1, P_ALL, 1, L"Start with Windows (minimised)", 32, 264, 336, 28 },
+    { ID_HOTKEYS, K_TOGGLE, 1, P_ALL, 1, L"Global hotkeys (Ctrl+Alt+T, P, S, Up, Down)", 32, 292, 336, 28 },
+    { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 342, 368, 140 },
+    { ID_NONE, K_TITLE, 1, P_ALL, 1, g_upd_title, 32, 354, 336, 20 },
+    { ID_UPD_AUTO, K_TOGGLE, 1, P_ALL, 1, L"Check for updates when App Resizer starts", 32, 380, 336, 28 },
+    { ID_UPD_CHECK, K_BTN, 1, P_ALL, 1, L"Check now", 32, 416, 104, 32 },
+    { ID_UPD_PAGE, K_BTN, 1, P_ALL, 1, L"Release notes", 144, 416, 120, 32 },
+    { ID_NONE, K_SUB, 1, P_ALL, 1, g_upd_status, 32, 454, 336, 20 },
+    { ID_OPEN_FOLDER, K_GHOST, 1, P_ALL, 0, L"\xE8B7\tOpen settings folder", 16, 496, 190, 36 },
+    { ID_DONE, K_PRIMARY, 1, P_ALL, 0, L"Done", 284, 496, 100, 36 },
 };
 #define NCTL (int)(sizeof g_ctl / sizeof g_ctl[0])
-static const int CLIENT_W[2] = { 540, 380 };
-static const int CLIENT_H[2] = { 558, 486 };
+static const int CLIENT_W[2] = { 560, 400 };
+static const int CLIENT_H[2] = { 664, 548 };
 
 /* ================================================================== helpers */
 static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
@@ -696,16 +717,27 @@ static void apply_theme(void)
 {
     COLORREF a = ACCENTS[g_accent % 6];
     g_dark = g_theme == 2 || (g_theme == 0 && system_dark());
+    /* Windows 11 style neutrals: soft background, white or raised cards, thin strokes */
     if (g_dark) {
-        T = (Theme){ RGB(0x1B, 0x1C, 0x1F), RGB(0x26, 0x28, 0x2C), RGB(0x36, 0x39, 0x3F), RGB(0xE8, 0xE9, 0xEC),
-                     RGB(0x9C, 0xA1, 0xA9), RGB(0x34, 0x37, 0x3D), RGB(0x40, 0x43, 0x4A), RGB(0x4A, 0x4E, 0x56),
-                     RGB(0x1B, 0x1C, 0x1F), RGB(0x45, 0x49, 0x50), RGB(0x55, 0x59, 0x61), RGB(0x14, 0x15, 0x18),
-                     RGB(0x0B, 0x0B, 0x0D), RGB(0x30, 0x33, 0x39), RGB(0x44, 0x48, 0x4F), 0, 0, 0 };
+        T.bg = RGB(0x1C, 0x1C, 0x1C);       T.card = RGB(0x27, 0x27, 0x27);   T.border = RGB(0x33, 0x33, 0x33);
+        T.text = RGB(0xF2, 0xF2, 0xF2);     T.sub = RGB(0xA8, 0xA8, 0xA8);
+        T.btn = RGB(0x32, 0x32, 0x32);      T.btnHover = RGB(0x3A, 0x3A, 0x3A); T.btnDown = RGB(0x2C, 0x2C, 0x2C);
+        T.btnLine = RGB(0x40, 0x40, 0x40);
+        T.edit = RGB(0x1F, 0x1F, 0x1F);     T.editBorder = RGB(0x45, 0x45, 0x45);
+        T.toggleOff = RGB(0xA0, 0xA0, 0xA0);
+        T.desk = RGB(0x16, 0x16, 0x16);     T.taskbar = RGB(0x0E, 0x0E, 0x0E);
+        T.cellEmpty = RGB(0x30, 0x30, 0x30); T.cellLine = RGB(0x3C, 0x3C, 0x3C);
+        T.track = RGB(0x1F, 0x1F, 0x1F);    T.tabSel = RGB(0x3A, 0x3A, 0x3A); T.chip = RGB(0x33, 0x33, 0x33);
     } else {
-        T = (Theme){ RGB(0xF2, 0xF3, 0xF5), RGB(0xFF, 0xFF, 0xFF), RGB(0xDF, 0xE2, 0xE6), RGB(0x1F, 0x23, 0x28),
-                     RGB(0x63, 0x6B, 0x74), RGB(0xF1, 0xF3, 0xF5), RGB(0xE4, 0xE7, 0xEB), RGB(0xD7, 0xDB, 0xE0),
-                     RGB(0xFF, 0xFF, 0xFF), RGB(0xC9, 0xCE, 0xD5), RGB(0xC3, 0xC8, 0xD0), RGB(0xE6, 0xE9, 0xEE),
-                     RGB(0xB8, 0xBE, 0xC7), RGB(0xF7, 0xF8, 0xFA), RGB(0xC9, 0xCE, 0xD5), 0, 0, 0 };
+        T.bg = RGB(0xF3, 0xF3, 0xF3);       T.card = RGB(0xFF, 0xFF, 0xFF);   T.border = RGB(0xE5, 0xE5, 0xE5);
+        T.text = RGB(0x1B, 0x1B, 0x1B);     T.sub = RGB(0x61, 0x61, 0x61);
+        T.btn = RGB(0xFB, 0xFB, 0xFB);      T.btnHover = RGB(0xF3, 0xF3, 0xF3); T.btnDown = RGB(0xEB, 0xEB, 0xEB);
+        T.btnLine = RGB(0xDC, 0xDC, 0xDC);
+        T.edit = RGB(0xFF, 0xFF, 0xFF);     T.editBorder = RGB(0xD0, 0xD0, 0xD0);
+        T.toggleOff = RGB(0x80, 0x80, 0x80);
+        T.desk = RGB(0xF0, 0xF2, 0xF5);     T.taskbar = RGB(0xD9, 0xDD, 0xE3);
+        T.cellEmpty = RGB(0xF3, 0xF3, 0xF3); T.cellLine = RGB(0xDE, 0xDE, 0xDE);
+        T.track = RGB(0xEE, 0xEE, 0xEE);    T.tabSel = RGB(0xFF, 0xFF, 0xFF); T.chip = RGB(0xF3, 0xF3, 0xF3);
     }
     T.accent = a;
     T.accentHover = g_dark ? mix(a, RGB(255, 255, 255), 0.12) : mix(a, RGB(0, 0, 0), 0.10);
@@ -720,24 +752,63 @@ static void apply_theme(void)
     if (g_settings) theme_controls(g_settings);
 }
 
+static int CALLBACK font_found(const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM lp)
+{
+    (void)lf; (void)tm; (void)type;
+    *(BOOL *)lp = TRUE;
+    return 0;
+}
+
+static BOOL have_font(const wchar_t *face)
+{
+    LOGFONTW lf = { 0 };
+    BOOL found = FALSE;
+    HDC dc = GetDC(NULL);
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lstrcpynW(lf.lfFaceName, face, LF_FACESIZE);
+    EnumFontFamiliesExW(dc, &lf, font_found, (LPARAM)&found, 0);
+    ReleaseDC(NULL, dc);
+    return found;
+}
+
+/* a font of a family at a pixel size; semibold picks the family's own Semibold face when there is one */
+static HFONT make_font(const wchar_t *face, int px, BOOL semibold)
+{
+    LOGFONTW lf = { 0 };
+    wchar_t sb[LF_FACESIZE];
+    lf.lfHeight = -S(px);
+    lf.lfWeight = FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    lstrcpynW(lf.lfFaceName, face, LF_FACESIZE);
+    if (semibold) {
+        swprintf(sb, LF_FACESIZE, L"%ls Semibold", face);
+        if (have_font(sb)) lstrcpynW(lf.lfFaceName, sb, LF_FACESIZE);
+        else lf.lfWeight = FW_SEMIBOLD;
+    }
+    return CreateFontIndirectW(&lf);
+}
+
+/* Segoe UI Variable on Windows 11 (the system's own UI font), Segoe UI on Windows 10 */
 static void make_fonts(void)
 {
-    NONCLIENTMETRICSW ncm = { sizeof ncm };
-    LOGFONTW lf;
-    HFONT *fs[4] = { &g_font, &g_font_bold, &g_font_title, &g_font_small };
-    for (int i = 0; i < 4; i++) if (*fs[i]) { DeleteObject(*fs[i]); *fs[i] = NULL; }
-    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
-    lf = ncm.lfMessageFont;
-    lstrcpyW(lf.lfFaceName, L"Segoe UI");
-    lf.lfQuality = CLEARTYPE_QUALITY;
-    lf.lfHeight = -MulDiv(9, (int)g_dpi, 72); lf.lfWeight = FW_NORMAL;
-    g_font = CreateFontIndirectW(&lf);
-    lf.lfWeight = FW_SEMIBOLD;
-    g_font_bold = CreateFontIndirectW(&lf);
-    lf.lfHeight = -MulDiv(14, (int)g_dpi, 72);
-    g_font_title = CreateFontIndirectW(&lf);
-    lf.lfHeight = -MulDiv(8, (int)g_dpi, 72); lf.lfWeight = FW_NORMAL;
-    g_font_small = CreateFontIndirectW(&lf);
+    HFONT *fs[5] = { &g_font, &g_font_bold, &g_font_title, &g_font_small, &g_font_icon };
+    for (int i = 0; i < 5; i++) if (*fs[i]) { DeleteObject(*fs[i]); *fs[i] = NULL; }
+    BOOL var = have_font(L"Segoe UI Variable Text");
+    const wchar_t *body = var ? L"Segoe UI Variable Text" : L"Segoe UI";
+    const wchar_t *disp = var ? L"Segoe UI Variable Display" : L"Segoe UI";
+    const wchar_t *small = var ? L"Segoe UI Variable Small" : L"Segoe UI";
+    if (var && !have_font(disp)) disp = body;
+    if (var && !have_font(small)) small = body;
+    g_font = make_font(body, 14, FALSE);
+    g_font_bold = make_font(body, 14, TRUE);
+    g_font_title = make_font(disp, 20, TRUE);
+    g_font_small = make_font(small, 12, FALSE);
+    {
+        const wchar_t *ic = have_font(L"Segoe Fluent Icons") ? L"Segoe Fluent Icons"
+                          : have_font(L"Segoe MDL2 Assets") ? L"Segoe MDL2 Assets" : NULL;
+        g_font_icon = ic ? make_font(ic, 14, FALSE) : NULL;
+    }
     {
         HDC dc = GetDC(NULL);
         HGDIOBJ of = SelectObject(dc, g_font);
@@ -947,15 +1018,16 @@ static void update_preview(void)
     set_state(ID_AUTO, g_auto);
     invalidate_ctl(ID_PICKER);
     invalidate_ctl(ID_PREVIEW);
-    if (g_main) {
-        RECT r = { 0, S(300), S(CLIENT_W[0]), S(342) };
-        InvalidateRect(g_main, &r, FALSE);
-    }
+    for (int i = 0; i < NCTL && g_main; i++)
+        if (g_ctl[i].win == 0 && (g_ctl[i].kind == K_DYN || g_ctl[i].kind == K_DYNSUB)) {
+            RECT r = srect(&g_ctl[i]);
+            InvalidateRect(g_main, &r, FALSE);
+        }
 }
 
 static void draw_picker(HDC dc, RECT r)
 {
-    int cell = S(20), gap = S(3), sc, sr;
+    int cell = S(PICK_CELL), gap = S(PICK_GAP), sc, sr;
     BOOL hovering = g_hc > 0;
     COLORREF on;
     if (hovering) { sc = g_hc; sr = g_hr; on = T.accent; }
@@ -1021,6 +1093,56 @@ static void draw_preview(HDC dc, RECT r)
     }
 }
 
+/* Windows 11 style focus underline for text fields */
+static void focus_bar(HDC dc, RECT r)
+{
+    RECT b = { r.left + S(4), r.bottom - S(2), r.right - S(4), r.bottom };
+    HBRUSH br = CreateSolidBrush(T.accent);
+    FillRect(dc, &b, br);
+    DeleteObject(br);
+}
+
+/* hotkey list: one "keys<TAB>what it does" per line, keys drawn as small key caps */
+static void draw_keys(HDC dc, const wchar_t *s, RECT r)
+{
+    int y = r.top, row = S(26);
+    while (*s) {
+        const wchar_t *nl = wcschr(s, L'\n'), *tab = wcschr(s, L'\t');
+        int len = nl ? (int)(nl - s) : lstrlenW(s);
+        if (tab && tab - s < len) {
+            wchar_t keys[64], what[160];
+            int kl = (int)(tab - s);
+            lstrcpynW(keys, s, kl + 1 < 64 ? kl + 1 : 64);
+            lstrcpynW(what, tab + 1, len - kl < 160 ? len - kl : 160);
+            RECT k = { r.left, y + S(2), r.left, y + row - S(2) };
+            HGDIOBJ of = SelectObject(dc, g_font_small);
+            SIZE sz;
+            GetTextExtentPoint32W(dc, keys, lstrlenW(keys), &sz);
+            SelectObject(dc, of);
+            k.right = k.left + sz.cx + S(16);
+            aa_rrect(dc, k, S(4), T.chip, T.border, T.card);
+            text(dc, keys, k, g_font_small, T.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            RECT w = { r.left + S(130), y, r.right, y + row };
+            text(dc, what, w, g_font, T.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += row;
+        }
+        s += len;
+        if (*s) s++;
+    }
+}
+
+/* small chevron for drop-down boxes */
+static void chevron(HDC dc, int cx, int cy, COLORREF col)
+{
+    int a = S(4) > 3 ? S(4) : 3, w = S(1) > 1 ? S(1) : 1;
+    HPEN pn = CreatePen(PS_SOLID, w, col);
+    HGDIOBJ op = SelectObject(dc, pn);
+    POINT p[3] = { { cx - a, cy - a / 2 }, { cx, cy + a / 2 }, { cx + a + 1, cy - a / 2 - 1 } };
+    Polyline(dc, p, 3);
+    SelectObject(dc, op);
+    DeleteObject(pn);
+}
+
 /* ================================================================== painting */
 static void paint_window(HWND hwnd, int win)
 {
@@ -1037,23 +1159,40 @@ static void paint_window(HWND hwnd, int win)
         if (c->win != win || !visible(c)) continue;
         RECT r = srect(c);
         switch (c->kind) {
-        case K_CARD: aa_rrect(m, r, S(10), T.card, T.border, T.bg); break;
-        case K_HEADER: text(m, c->text, r, g_font_title, T.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE); break;
+        case K_CARD: aa_rrect(m, r, S(8), T.card, T.border, T.bg); break;
+        case K_HEADER:
+            text(m, c->text, r, g_font_title, T.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            if (win == 0) {   /* version after the name, sharing its baseline */
+                RECT t = r;
+                HGDIOBJ of = SelectObject(m, g_font_title);
+                DrawTextW(m, c->text, -1, &t, DT_LEFT | DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
+                SelectObject(m, of);
+                RECT v = { t.right + S(8), r.top + S(3), r.right, r.bottom };
+                text(m, L"v" APP_VERSION, v, g_font_small, T.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            break;
+        case K_TRACK: aa_rrect(m, r, S(7), T.track, g_dark ? T.track : T.border, c->oncard ? T.card : T.bg); break;
         case K_TITLE: text(m, c->text, r, g_font_bold, T.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE); break;
-        case K_TEXT: text(m, c->text, r, g_font, T.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE); break;
-        case K_DYN: text(m, c->text, r, g_font_bold, T.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE); break;
+        case K_TEXT: text(m, c->text, r, g_font, T.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE); break;
+        case K_DYN: text(m, c->text, r, g_font_bold, T.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE); break;
         case K_SUB: case K_DYNSUB: text(m, c->text, r, g_font_small, T.sub, DT_LEFT | DT_WORDBREAK); break;
+        case K_KEYS: draw_keys(m, c->text, r); break;
         case K_STATUS: {
-            int dy = r.top + S(2) + g_font_h / 2 - S(4);
-            ss_rrect(m, r.left, dy, S(8), S(8), S(4), T.accent, T.accent, T.bg);
-            r.left += S(16);
-            r.top += S(2);
-            text(m, c->text, r, g_font, T.text, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+            RECT line = { r.left, r.top, r.right, r.top + 1 };
+            HBRUSH lb = CreateSolidBrush(T.border);
+            FillRect(m, &line, lb);
+            DeleteObject(lb);
+            int d = S(8), dy = r.top + (r.bottom - r.top - d) / 2;
+            ss_rrect(m, r.left + S(20), dy, d, d, d / 2, T.accent, T.accent, T.bg);
+            r.left += S(36);
+            r.right -= S(16);
+            text(m, c->text, r, g_font, T.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             break;
         }
         case K_EDIT: {
             BOOL focus = c->hwnd && GetFocus() == c->hwnd;
-            aa_rrect(m, r, S(6), T.edit, focus ? T.accent : T.editBorder, T.card);
+            aa_rrect(m, r, S(5), T.edit, focus ? mix(T.editBorder, T.accent, 0.5) : T.editBorder, T.card);
+            if (focus) focus_bar(m, r);
             break;
         }
         case K_PICKER: draw_picker(m, r); break;
@@ -1074,7 +1213,7 @@ static void draw_item(DRAWITEMSTRUCT *d)
     if (!c) return;
     RECT rc = d->rcItem;
     int w = rc.right - rc.left, h = rc.bottom - rc.top;
-    COLORREF behind = c->oncard ? T.card : T.bg;
+    COLORREF behind = c->kind == K_TAB ? T.track : c->oncard ? T.card : T.bg;
     BOOL down = (d->itemState & ODS_SELECTED) != 0, focus = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
     HDC m = CreateCompatibleDC(d->hDC);
     HBITMAP b = CreateCompatibleBitmap(d->hDC, w, h);
@@ -1085,13 +1224,44 @@ static void draw_item(DRAWITEMSTRUCT *d)
     DeleteObject(bb);
 
     switch (c->kind) {
-    case K_BTN: case K_PRIMARY: case K_SEG: {
+    case K_BTN: case K_PRIMARY: case K_SEG: case K_GHOST: {
         BOOL accent = c->kind == K_PRIMARY || (c->kind == K_SEG && c->state);
-        COLORREF fill, line, fg;
-        if (accent) { fill = (c->hover || down) ? T.accentHover : T.accent; line = fill; fg = T.accentText; }
-        else { fill = down ? T.btnDown : (c->hover ? T.btnHover : T.btn); line = T.border; fg = T.text; }
-        aa_rrect(m, all, S(7), fill, line, behind);
-        text(m, c->text, all, accent ? g_font_bold : g_font, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        COLORREF fill, line, fg, fg2;
+        if (accent) {
+            fill = down ? mix(T.accent, behind, 0.15) : c->hover ? T.accentHover : T.accent;
+            line = fill; fg = T.accentText; fg2 = mix(T.accentText, fill, 0.30);
+        } else if (c->kind == K_GHOST) {
+            fill = down ? T.btnDown : c->hover ? (g_dark ? T.btnHover : T.btnDown) : behind;
+            line = fill; fg = T.text; fg2 = T.text;
+        } else {
+            fill = down ? T.btnDown : (c->hover ? T.btnHover : T.btn);
+            line = T.btnLine; fg = down ? T.sub : T.text; fg2 = T.sub;
+        }
+        if (fill != behind) aa_rrect(m, all, S(5), fill, line, behind);
+        /* "a\tb": K_PRIMARY shows b as a dimmer hotkey hint after the label; K_GHOST uses a as an icon glyph */
+        const wchar_t *tab = wcschr(c->text, L'\t');
+        if (!tab) {
+            text(m, c->text, all, accent ? g_font_bold : g_font, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            wchar_t first[64];
+            const wchar_t *second = tab + 1;
+            int fl = (int)(tab - c->text);
+            lstrcpynW(first, c->text, fl + 1 < 64 ? fl + 1 : 64);
+            BOOL icon = c->kind == K_GHOST;
+            HFONT f1 = icon ? g_font_icon : g_font_bold, f2 = icon ? g_font : g_font_small;
+            SIZE s1 = { 0 }, s2;
+            HGDIOBJ of = SelectObject(m, f2);
+            GetTextExtentPoint32W(m, second, lstrlenW(second), &s2);
+            if (f1) { SelectObject(m, f1); GetTextExtentPoint32W(m, first, lstrlenW(first), &s1); }
+            SelectObject(m, of);
+            int gap = f1 ? (icon ? S(8) : S(10)) : 0, x = (w - s1.cx - gap - s2.cx) / 2;
+            if (f1) {
+                RECT r1 = { x, 0, x + s1.cx, h };
+                text(m, first, r1, f1, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            RECT r2 = { x + s1.cx + gap, 0, w, h };
+            text(m, second, r2, f2, icon ? fg : fg2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
         if (focus) {
             RECT f = all;
             InflateRect(&f, -S(3), -S(3));
@@ -1100,16 +1270,34 @@ static void draw_item(DRAWITEMSTRUCT *d)
         }
         break;
     }
-    case K_TOGGLE: {
-        int tw = S(34), th = S(18), ty = (h - th) / 2, k = S(14);
+    case K_TAB: {
+        COLORREF fg = c->state ? T.text : (c->hover ? T.text : T.sub);
+        if (c->state) {
+            aa_rrect(m, all, S(5), T.tabSel, g_dark ? T.tabSel : T.border, behind);
+            RECT bar = { w / 2 - S(8), h - S(4), w / 2 + S(8), h - S(1) };
+            aa_rrect(m, bar, S(1), T.accent, T.accent, T.tabSel);
+        } else if (c->hover || down) {
+            aa_rrect(m, all, S(5), mix(T.track, T.text, 0.06), mix(T.track, T.text, 0.06), behind);
+        }
+        text(m, c->text, all, c->state ? g_font_bold : g_font, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (focus) { RECT f = all; InflateRect(&f, -S(3), -S(3)); SetTextColor(m, fg); DrawFocusRect(m, &f); }
+        break;
+    }
+    case K_TOGGLE: {   /* Windows 11 toggle switch */
+        int tw = S(40), th = S(20), ty = (h - th) / 2, k = c->hover ? S(14) : S(12);
         RECT tr = { 0, ty, tw, ty + th };
-        COLORREF track = c->state ? (c->hover ? T.accentHover : T.accent) : (c->hover ? mix(T.toggleOff, T.text, 0.15) : T.toggleOff);
-        aa_rrect(m, tr, th / 2, track, track, behind);
-        int kx = c->state ? tw - k - S(2) : S(2);
-        ss_rrect(m, kx, ty + (th - k) / 2, k, k, k / 2, RGB(255, 255, 255), RGB(255, 255, 255), track);
-        RECT lr = { tw + S(10), 0, w, h };
+        if (c->state) {
+            COLORREF track = c->hover ? T.accentHover : T.accent;
+            aa_rrect(m, tr, th / 2, track, track, behind);
+            ss_rrect(m, tw - (th - k) / 2 - k, ty + (th - k) / 2, k, k, k / 2, RGB(255, 255, 255), RGB(255, 255, 255), track);
+        } else {
+            COLORREF in = c->hover ? mix(behind, T.text, 0.05) : behind;
+            aa_rrect(m, tr, th / 2, in, T.toggleOff, behind);
+            ss_rrect(m, (th - k) / 2, ty + (th - k) / 2, k, k, k / 2, T.toggleOff, T.toggleOff, in);
+        }
+        RECT lr = { tw + S(12), 0, w, h };
         text(m, c->text, lr, g_font, T.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (focus) { RECT f = { tw + S(6), 1, w - 1, h - 1 }; SetTextColor(m, T.text); DrawFocusRect(m, &f); }
+        if (focus) { RECT f = { tw + S(8), 1, w - 1, h - 1 }; SetTextColor(m, T.text); DrawFocusRect(m, &f); }
         break;
     }
     case K_SWATCH: {
@@ -1162,6 +1350,86 @@ static LRESULT CALLBACK btn_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
     return DefSubclassProc(h, msg, wp, lp);
 }
 
+/* drop-down boxes: Windows draws them in the old style, so paint the closed box ourselves */
+static void combo_fit_edit(HWND h)
+{
+    COMBOBOXINFO ci = { sizeof ci };
+    RECT r;
+    if (!GetComboBoxInfo(h, &ci) || !ci.hwndItem || ci.hwndItem == h) return;
+    GetClientRect(h, &r);
+    int eh = g_font_h + 2;
+    SetWindowPos(ci.hwndItem, NULL, S(10), (r.bottom - eh) / 2, r.right - S(10) - S(32), eh,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void combo_paint(HWND h, Ctl *c)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT cr;
+    GetClientRect(h, &cr);
+    int w = cr.right, ht = cr.bottom;
+    HDC m = CreateCompatibleDC(dc);
+    HBITMAP b = CreateCompatibleBitmap(dc, w, ht);
+    HGDIOBJ ob = SelectObject(m, b);
+    HWND f = GetFocus();
+    BOOL focus = f == h || IsChild(h, f), dropped = (BOOL)SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0);
+    BOOL list = c && c->kind == K_COMBO;
+    COLORREF fill = list && c->hover && !dropped ? (g_dark ? T.btnHover : T.btnHover) : (list ? T.btn : T.edit);
+    COLORREF behind = c && !c->oncard ? T.bg : T.card;
+    aa_rrect(m, cr, S(5), fill, focus || dropped ? mix(T.editBorder, T.accent, 0.5) : (list ? T.btnLine : T.editBorder), behind);
+    if (list) {
+        int i = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+        wchar_t buf[512] = L"";
+        if (i >= 0 && SendMessageW(h, CB_GETLBTEXTLEN, i, 0) < 512) SendMessageW(h, CB_GETLBTEXT, i, (LPARAM)buf);
+        RECT tr = { S(11), 0, w - S(32), ht };
+        text(m, buf, tr, g_font, T.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    if (focus && !list) focus_bar(m, cr);
+    chevron(m, w - S(16), ht / 2, T.sub);
+    BitBlt(dc, 0, 0, w, ht, m, 0, 0, SRCCOPY);
+    SelectObject(m, ob);
+    DeleteObject(b);
+    DeleteDC(m);
+    EndPaint(h, &ps);
+}
+
+static LRESULT CALLBACK combo_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref)
+{
+    (void)id; (void)ref;
+    Ctl *c = find_hwnd(h);
+    LRESULT r;
+    switch (msg) {
+    case WM_PAINT: combo_paint(h, c); return 0;
+    case WM_PRINTCLIENT: case WM_ERASEBKGND: return 1;
+    case WM_MOUSEMOVE:
+        if (c && !c->hover) {
+            TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, h, 0 };
+            c->hover = 1;
+            TrackMouseEvent(&t);
+            InvalidateRect(h, NULL, FALSE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (c) { c->hover = 0; InvalidateRect(h, NULL, FALSE); }
+        break;
+    case WM_SIZE: case WM_WINDOWPOSCHANGED: case WM_SETFONT:
+        r = DefSubclassProc(h, msg, wp, lp);
+        combo_fit_edit(h);
+        return r;
+    case WM_SETFOCUS: case WM_KILLFOCUS: case WM_ENABLE: case WM_KEYDOWN: case WM_KEYUP: case WM_CHAR:
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_MOUSEWHEEL: case WM_COMMAND:
+    case CB_SETCURSEL: case CB_RESETCONTENT: case CB_SELECTSTRING: case CB_SHOWDROPDOWN:
+        r = DefSubclassProc(h, msg, wp, lp);
+        InvalidateRect(h, NULL, FALSE);
+        return r;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(h, combo_proc, 2);
+        break;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 static void create_controls(HWND hwnd, int win)
 {
     for (int i = 0; i < NCTL; i++) {
@@ -1174,17 +1442,19 @@ static void create_controls(HWND hwnd, int win)
         case K_COMBO:
             c->hwnd = CreateWindowExW(0, WC_COMBOBOXW, L"", st | WS_VSCROLL | CBS_DROPDOWNLIST,
                                       0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)c->id, g_inst, NULL);
+            SetWindowSubclass(c->hwnd, combo_proc, 2, 0);
             break;
         case K_COMBO_EDIT:
             c->hwnd = CreateWindowExW(0, WC_COMBOBOXW, L"", st | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL,
                                       0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)c->id, g_inst, NULL);
+            SetWindowSubclass(c->hwnd, combo_proc, 2, 0);
             break;
         case K_EDIT: {
             DWORD es = ES_AUTOHSCROLL | ((c->id == ID_X || c->id == ID_Y) ? 0 : ES_NUMBER);
             c->hwnd = CreateWindowExW(0, L"EDIT", L"", st | es, 0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)c->id, g_inst, NULL);
             break;
         }
-        case K_BTN: case K_PRIMARY: case K_SEG: case K_TOGGLE: case K_SWATCH:
+        case K_BTN: case K_PRIMARY: case K_SEG: case K_TAB: case K_GHOST: case K_TOGGLE: case K_SWATCH:
             c->hwnd = CreateWindowExW(0, L"BUTTON", c->text, st | BS_OWNERDRAW,
                                       0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)c->id, g_inst, NULL);
             SetWindowSubclass(c->hwnd, btn_proc, 1, 0);
@@ -1207,8 +1477,13 @@ static void layout(HWND hwnd, int win)
         }
         SendMessageW(c->hwnd, WM_SETFONT, (WPARAM)g_font, FALSE);
         if (c->kind == K_COMBO || c->kind == K_COMBO_EDIT) {
-            SendMessageW(c->hwnd, CB_SETITEMHEIGHT, (WPARAM)-1, S(20));
-            SendMessageW(c->hwnd, CB_SETITEMHEIGHT, 0, g_font_h + S(4));
+            RECT wr;
+            SendMessageW(c->hwnd, CB_SETITEMHEIGHT, (WPARAM)-1, S(26));
+            SendMessageW(c->hwnd, CB_SETITEMHEIGHT, 0, g_font_h + S(8));
+            GetWindowRect(c->hwnd, &wr);   /* make the closed box exactly the row height */
+            if (wr.bottom - wr.top != S(32))
+                SendMessageW(c->hwnd, CB_SETITEMHEIGHT, (WPARAM)-1, S(26) + S(32) - (wr.bottom - wr.top));
+            combo_fit_edit(c->hwnd);
         }
         if (win == 0) ShowWindow(c->hwnd, visible(c) ? SW_SHOW : SW_HIDE);
     }
@@ -2214,6 +2489,12 @@ static void on_downloaded(UpdateInfo *u)
 /* ================================================================== commands */
 static void on_command(int id, int code)
 {
+    {   /* our painted drop-down boxes follow their open and focus state */
+        Ctl *cc = find_id(id);
+        if (cc && cc->hwnd && (cc->kind == K_COMBO || cc->kind == K_COMBO_EDIT) &&
+            (code == CBN_DROPDOWN || code == CBN_CLOSEUP || code == CBN_SELCHANGE || code == CBN_SETFOCUS || code == CBN_KILLFOCUS))
+            InvalidateRect(cc->hwnd, NULL, FALSE);
+    }
     Ctl *c = find_id(id);
     if (c && (c->kind == K_TOGGLE) && (code == BN_CLICKED || code == BN_DOUBLECLICKED)) set_state(id, !c->state);
     if (c && (c->kind >= K_BTN && c->kind <= K_SWATCH) && code != BN_CLICKED && code != BN_DOUBLECLICKED) return;
@@ -2388,7 +2669,7 @@ static BOOL in_picker(int x, int y, int *col, int *row)
 {
     Ctl *c = find_id(ID_PICKER);
     RECT r = srect(c);
-    int cell = S(20) + S(3);
+    int cell = S(PICK_CELL) + S(PICK_GAP);
     if (g_page != P_GRID || x < r.left || y < r.top || x >= r.right || y >= r.bottom) return FALSE;
     *col = (x - r.left) / cell + 1;
     *row = (y - r.top) / cell + 1;
