@@ -62,6 +62,7 @@ enum {
     ID_NAV_GRID = 100, ID_NAV_RESIZE, ID_SETTINGS_BTN,
     ID_APP = 110, ID_APP_REFRESH, ID_SCREEN, ID_GAP, ID_PICKER, ID_PREVIEW, ID_AUTO,
     ID_BORDERLESS, ID_TASKBAR, ID_169, ID_TILE_APP, ID_TILE_ALL, ID_BORDERS_BACK, ID_SWAP,
+    ID_SZ_FIT, ID_SZ_SMALL, ID_SZ_SMALLER, ID_SZ_CUSTOM, ID_CW, ID_CH,
     ID_WIN = 130, ID_WIN_REFRESH, ID_W, ID_H, ID_X, ID_Y, ID_READ, ID_ONE_BORDERLESS,
     ID_APPLY, ID_ONE_BORDER_BACK, ID_DRAG_UNLOCK,
     ID_TH_SYS = 150, ID_TH_LIGHT, ID_TH_DARK, ID_ACC0, ID_ACC1, ID_ACC2, ID_ACC3, ID_ACC4, ID_ACC5,
@@ -126,6 +127,11 @@ static int g_app_count;
 static HWND g_cell_h[64];               /* the app's window sitting in each preview cell, if any */
 static BOOL g_any_placed;               /* at least one app window sits in a cell */
 static int g_swap_sel = -1;             /* preview cell picked for a swap, -1 = none */
+enum { SZ_FIT, SZ_SMALL, SZ_SMALLER, SZ_CUSTOM };
+static int g_size = SZ_FIT;             /* window size inside the grid */
+static int g_cw, g_ch;                  /* custom window size (0 = full cell) */
+static BOOL g_size_capped;              /* custom size was bigger than a cell */
+static BOOL g_filling;                  /* we are writing the size boxes ourselves */
 
 static wchar_t g_status[512] = L"Ready.";
 static wchar_t g_pick_label[64] = L"Auto";
@@ -173,7 +179,7 @@ static Ctl g_ctl[] = {
     { ID_SETTINGS_BTN, K_BTN, 0, P_ALL, 0, L"Settings", 424, 12, 100, 28 },
 
     /* grid page */
-    { ID_NONE, K_CARD, 0, P_GRID, 0, NULL, 16, 52, 508, 426 },
+    { ID_NONE, K_CARD, 0, P_GRID, 0, NULL, 16, 52, 508, 460 },
     { ID_NONE, K_TITLE, 0, P_GRID, 1, L"Tile windows in a grid", 32, 64, 300, 20 },
     { ID_NONE, K_TEXT, 0, P_GRID, 1, L"App", 32, 96, 46, 20 },
     { ID_APP, K_COMBO_EDIT, 0, P_GRID, 1, NULL, 84, 92, 314, 300 },
@@ -188,13 +194,21 @@ static Ctl g_ctl[] = {
     { ID_AUTO, K_SEG, 0, P_GRID, 1, L"Auto", 32, 309, 72, 26 },
     { ID_NONE, K_DYN, 0, P_GRID, 1, g_pick_label, 112, 312, 112, 20 },
     { ID_NONE, K_DYNSUB, 0, P_GRID, 1, g_caption, 232, 306, 276, 34 },
-    { ID_BORDERLESS, K_TOGGLE, 0, P_GRID, 1, L"Hide title bars", 32, 346, 230, 24 },
-    { ID_TASKBAR, K_TOGGLE, 0, P_GRID, 1, L"Keep the taskbar visible", 276, 346, 232, 24 },
-    { ID_169, K_TOGGLE, 0, P_GRID, 1, L"Auto prefers 16:9 cells (games)", 32, 374, 300, 24 },
-    { ID_SWAP, K_TOGGLE, 0, P_GRID, 1, L"Swap spots: drop a tiled window onto another (hold Shift to just move)", 32, 402, 476, 24 },
-    { ID_TILE_APP, K_PRIMARY, 0, P_GRID, 1, L"Tile this app   (Ctrl+Alt+T)", 32, 434, 206, 32 },
-    { ID_TILE_ALL, K_BTN, 0, P_GRID, 1, L"Tile all on screen", 246, 434, 140, 32 },
-    { ID_BORDERS_BACK, K_BTN, 0, P_GRID, 1, L"Borders back", 394, 434, 114, 32 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, L"Size", 32, 351, 40, 20 },
+    { ID_SZ_FIT, K_SEG, 0, P_GRID, 1, L"Fit screen", 74, 346, 88, 26 },
+    { ID_SZ_SMALL, K_SEG, 0, P_GRID, 1, L"Small", 166, 346, 62, 26 },
+    { ID_SZ_SMALLER, K_SEG, 0, P_GRID, 1, L"Smaller", 232, 346, 72, 26 },
+    { ID_SZ_CUSTOM, K_SEG, 0, P_GRID, 1, L"Custom", 308, 346, 70, 26 },
+    { ID_CW, K_EDIT, 0, P_GRID, 1, NULL, 384, 345, 52, 27 },
+    { ID_NONE, K_TEXT, 0, P_GRID, 1, TIMES, 441, 351, 12, 20 },
+    { ID_CH, K_EDIT, 0, P_GRID, 1, NULL, 456, 345, 52, 27 },
+    { ID_BORDERLESS, K_TOGGLE, 0, P_GRID, 1, L"Hide title bars", 32, 380, 230, 24 },
+    { ID_TASKBAR, K_TOGGLE, 0, P_GRID, 1, L"Keep the taskbar visible", 276, 380, 232, 24 },
+    { ID_169, K_TOGGLE, 0, P_GRID, 1, L"Auto prefers 16:9 cells (games)", 32, 408, 300, 24 },
+    { ID_SWAP, K_TOGGLE, 0, P_GRID, 1, L"Swap spots: drop a tiled window onto another (hold Shift to just move)", 32, 436, 476, 24 },
+    { ID_TILE_APP, K_PRIMARY, 0, P_GRID, 1, L"Tile this app   (Ctrl+Alt+T)", 32, 468, 206, 32 },
+    { ID_TILE_ALL, K_BTN, 0, P_GRID, 1, L"Tile all on screen", 246, 468, 140, 32 },
+    { ID_BORDERS_BACK, K_BTN, 0, P_GRID, 1, L"Borders back", 394, 468, 114, 32 },
 
     /* resize page */
     { ID_NONE, K_CARD, 0, P_RESIZE, 0, NULL, 16, 52, 508, 196 },
@@ -227,7 +241,7 @@ static Ctl g_ctl[] = {
       DOT L"  Ctrl+Alt+Up / Down grow or shrink it by 10%  " DOT L"  Ctrl+Alt+S over one window, then over another: "
       L"swap them", 32, 380, 476, 54 },
 
-    { ID_NONE, K_STATUS, 0, P_ALL, 0, g_status, 20, 486, 500, 32 },
+    { ID_NONE, K_STATUS, 0, P_ALL, 0, g_status, 20, 520, 500, 32 },
 
     /* settings window */
     { ID_NONE, K_HEADER, 1, P_ALL, 0, L"Settings", 20, 12, 200, 28 },
@@ -257,7 +271,7 @@ static Ctl g_ctl[] = {
 };
 #define NCTL (int)(sizeof g_ctl / sizeof g_ctl[0])
 static const int CLIENT_W[2] = { 540, 380 };
-static const int CLIENT_H[2] = { 524, 486 };
+static const int CLIENT_H[2] = { 558, 486 };
 
 /* ================================================================== helpers */
 static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
@@ -489,7 +503,7 @@ static void splits(int total, int parts, int *out)
     int base = total / parts, extra = total % parts;
     for (int i = 0; i < parts; i++) out[i] = base + (i >= parts - extra ? 1 : 0);
 }
-static int cell_rects(Rc area, int cols, int rows, int gap, Rc *out, int cap)
+static int full_cells(Rc area, int cols, int rows, int gap, Rc *out, int cap)
 {
     int xs[64], ys[64], n = 0, y;
     int uw = area.w - gap * (cols + 1), uh = area.h - gap * (rows + 1);
@@ -504,6 +518,30 @@ static int cell_rects(Rc area, int cols, int rows, int gap, Rc *out, int cap)
             x += xs[c] + gap;
         }
         y += ys[r] + gap;
+    }
+    return n;
+}
+/* the grid's cells at the chosen window size: Fit screen fills the screen; Small, Smaller and Custom
+ * make every window the same smaller size and pack them from the top left, so they never overlap */
+static int cell_rects(Rc area, int cols, int rows, int gap, Rc *out, int cap)
+{
+    int n = full_cells(area, cols, rows, gap, out, cap), w, h, minw = 1 << 30, minh = 1 << 30;
+    g_size_capped = FALSE;
+    if (n == 0 || g_size == SZ_FIT) return n;
+    for (int i = 0; i < n; i++) { if (out[i].w < minw) minw = out[i].w; if (out[i].h < minh) minh = out[i].h; }
+    if (g_size == SZ_SMALL) { w = minw * 3 / 4; h = minh * 3 / 4; }
+    else if (g_size == SZ_SMALLER) { w = minw / 2; h = minh / 2; }
+    else {
+        w = g_cw > 0 ? g_cw : minw; h = g_ch > 0 ? g_ch : minh;
+        if (w > minw || h > minh) g_size_capped = TRUE;
+        if (w > minw) w = minw;
+        if (h > minh) h = minh;
+    }
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    for (int i = 0; i < n; i++) {
+        int c = i % cols, r = i / cols;
+        out[i] = (Rc){ area.x + gap + c * (w + gap), area.y + gap + r * (h + gap), w, h };
     }
     return n;
 }
@@ -762,6 +800,9 @@ static void save_settings(void)
     ini_set_int(L"one_borderless", checked(ID_ONE_BORDERLESS));
     ini_set_int(L"drag_unlock", checked(ID_DRAG_UNLOCK));
     ini_set_int(L"swap_drop", checked(ID_SWAP));
+    ini_set_int(L"cell_size", g_size);
+    ini_set_int(L"cell_w", g_cw);
+    ini_set_int(L"cell_h", g_ch);
     ini_set_int(L"w", get_int(ID_W, 640));
     ini_set_int(L"h", get_int(ID_H, 360));
     ini_set_int(L"theme", g_theme);
@@ -792,6 +833,16 @@ static void load_settings(void)
     set_state(ID_ONE_BORDERLESS, ini_int(L"one_borderless", 0));
     set_state(ID_DRAG_UNLOCK, ini_int(L"drag_unlock", 0));
     set_state(ID_SWAP, ini_int(L"swap_drop", 1));
+    g_size = ini_int(L"cell_size", SZ_FIT);
+    if (g_size < SZ_FIT || g_size > SZ_CUSTOM) g_size = SZ_FIT;
+    g_cw = ini_int(L"cell_w", 0);
+    g_ch = ini_int(L"cell_h", 0);
+    if (g_size == SZ_CUSTOM) {
+        g_filling = TRUE;
+        if (g_cw > 0) set_int(ID_CW, g_cw);
+        if (g_ch > 0) set_int(ID_CH, g_ch);
+        g_filling = FALSE;
+    }
     set_state(ID_AUTO, g_auto);
 }
 
@@ -867,11 +918,21 @@ static void update_preview(void)
     int n = cell_rects(area, g_pc, g_pr, gap, cells, 64);
     int cw = n ? cells[0].w : 0, ch = n ? cells[0].h : 0, total = g_pc * g_pr;
     map_cells(cells, n);
+    for (int i = 0; i < 4; i++) set_state(ID_SZ_FIT + i, g_size == i);
+    if (n && g_size != SZ_CUSTOM) {   /* show the size each preset gives */
+        g_filling = TRUE;
+        if (get_int(ID_CW, -1) != cw) set_int(ID_CW, cw);
+        if (get_int(ID_CH, -1) != ch) set_int(ID_CH, ch);
+        g_filling = FALSE;
+    }
     if (!n) swprintf(g_caption, 256, L"That gap is too big for %d " TIMES L" %d on this screen.", g_pc, g_pr);
     else if (g_hc > 0)
         swprintf(g_caption, 256, L"Click to use %d " TIMES L" %d: each window %d " TIMES L" %d px.", g_pc, g_pr, cw, ch);
     else if (g_swap_sel >= 0)
         swprintf(g_caption, 256, L"Window %d picked. Click another spot to swap, or the same one to cancel.", g_swap_sel + 1);
+    else if (g_size_capped)
+        swprintf(g_caption, 256, L"Custom size is bigger than a %d " TIMES L" %d cell, so each window is %d " TIMES L" %d px.",
+                 g_pc, g_pr, cw, ch);
     else if (g_any_placed)
         swprintf(g_caption, 256, L"To swap two windows, click one numbered spot, then another.");
     else if (g_app_count == 0)
@@ -2173,9 +2234,25 @@ static void on_command(int id, int code)
         } else if (code == CBN_EDITCHANGE) { recount(); update_preview(); }
         break;
     case ID_SCREEN: if (code == CBN_SELCHANGE) { update_preview(); save_settings(); } break;
-    case ID_GAP: case ID_W: case ID_H: case ID_X: case ID_Y:
+    case ID_GAP: case ID_W: case ID_H: case ID_X: case ID_Y: case ID_CW: case ID_CH:
         if (code == EN_SETFOCUS || code == EN_KILLFOCUS) invalidate_ctl(id);
         if (id == ID_GAP && code == EN_CHANGE) update_preview();
+        if ((id == ID_CW || id == ID_CH) && code == EN_CHANGE && !g_filling) {
+            /* typing a size switches to Custom */
+            g_size = SZ_CUSTOM;
+            g_cw = get_int(ID_CW, 0); g_ch = get_int(ID_CH, 0);
+            update_preview();
+        }
+        if ((id == ID_CW || id == ID_CH) && code == EN_KILLFOCUS) save_settings();
+        break;
+    case ID_SZ_FIT: case ID_SZ_SMALL: case ID_SZ_SMALLER: case ID_SZ_CUSTOM:
+        g_size = id - ID_SZ_FIT;
+        if (g_size == SZ_CUSTOM) {
+            g_cw = get_int(ID_CW, 0); g_ch = get_int(ID_CH, 0);
+            SetFocus(ctl(ID_CW));
+            SendMessageW(ctl(ID_CW), EM_SETSEL, 0, -1);
+        }
+        update_preview(); save_settings();
         break;
     case ID_AUTO: g_auto = TRUE; update_preview(); save_settings(); break;
     case ID_BORDERLESS: case ID_ONE_BORDERLESS: save_settings(); break;
