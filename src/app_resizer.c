@@ -482,6 +482,12 @@ static void set_borderless(HWND h, BOOL on)
     SetWindowPos(h, NULL, 0, 0, 0, 0, BASE_FLAGS | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
 }
 
+static BOOL was_stripped(HWND h)
+{
+    for (int i = 0; i < g_nsaved; i++) if (g_saved[i].hwnd == h) return TRUE;
+    return FALSE;
+}
+
 static BOOL close_size(const Rc *a, const Rc *b) { return abs(a->w - b->w) <= 2 && abs(a->h - b->h) <= 2; }
 
 static BOOL force_resize(HWND h, int x, int y, int w, int hh, BOOL borderless,
@@ -494,6 +500,7 @@ static BOOL force_resize(HWND h, int x, int y, int w, int hh, BOOL borderless,
     if (!IsWindow(h)) { *note = L"window no longer exists"; return FALSE; }
     if (IsIconic(h) || IsZoomed(h)) ShowWindow(h, SW_RESTORE);
     if (borderless) set_borderless(h, TRUE);
+    else if (was_stripped(h)) set_borderless(h, FALSE);   /* option now off: give back the title bar we took */
     if (w < 1) w = 1;
     if (hh < 1) hh = 1;
     target = (Rc){ x, y, w, hh };
@@ -1722,7 +1729,7 @@ static void do_scale(double f)
     int nw = (int)lround(r.w * f), nh = (int)lround(r.h * f);
     if (nw < 50) nw = 50;
     if (nh < 30) nh = 30;
-    force_resize(h, r.x, r.y, nw, nh, FALSE, TRUE, 0, &note);
+    force_resize(h, r.x, r.y, nw, nh, was_stripped(h), TRUE, 0, &note);
     if (!get_frame_rect(h, &r)) get_rect(h, &r);
     status(L"Window under the mouse is now %d " TIMES L" %d%ls%ls.", r.w, r.h, note[0] ? L": " : L"", note);
 }
@@ -2678,8 +2685,8 @@ static void preview_click(int i)
         BOOL ok;
         swap_cancel_sel();
         swap_pick_cancel();
-        ok = force_resize(a, cells[i].x, cells[i].y, cells[i].w, cells[i].h, borderless, TRUE, 0, &note);
-        if (b) ok = force_resize(b, cells[from].x, cells[from].y, cells[from].w, cells[from].h, borderless, TRUE, 0, &note) && ok;
+        ok = force_resize(a, cells[i].x, cells[i].y, cells[i].w, cells[i].h, borderless || was_stripped(a), TRUE, 0, &note);
+        if (b) ok = force_resize(b, cells[from].x, cells[from].y, cells[from].w, cells[from].h, borderless || was_stripped(b), TRUE, 0, &note) && ok;
         if (b) status(ok ? L"Swapped windows %d and %d." : L"Swapped windows %d and %d, but one didn't fit its spot exactly.", from + 1, i + 1);
         else status(L"Moved window %d to spot %d.", from + 1, i + 1);
         g_ncache = list_windows(g_cache, MAX_WINS);
