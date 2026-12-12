@@ -67,7 +67,8 @@ enum {
     ID_APPLY, ID_ONE_BORDER_BACK, ID_DRAG_UNLOCK,
     ID_TH_SYS = 150, ID_TH_LIGHT, ID_TH_DARK, ID_ACC0, ID_ACC1, ID_ACC2, ID_ACC3, ID_ACC4, ID_ACC5,
     ID_TOPMOST = 160, ID_STARTUP, ID_HOTKEYS, ID_OPEN_FOLDER, ID_DONE,
-    ID_UPD_AUTO = 170, ID_UPD_CHECK, ID_UPD_PAGE
+    ID_UPD_AUTO = 170, ID_UPD_CHECK, ID_UPD_PAGE,
+    ID_CLOSE_MIN = 180, ID_CLOSE_EXIT, ID_QUIT
 };
 enum { HK_TILE = 1, HK_PICK, HK_SHRINK, HK_GROW, HK_SWAP };
 enum { TIMER_DRAG = 1, TIMER_DRAG_FINAL, TIMER_KEEP_MOVE, TIMER_SWAP_PICK };
@@ -114,6 +115,8 @@ static int g_theme;          /* 0 system, 1 light, 2 dark */
 static int g_accent;         /* index into ACCENTS */
 static int g_page = P_GRID;
 static BOOL g_hotkeys = TRUE, g_topmost = FALSE;
+static BOOL g_close_min = TRUE;   /* the close button minimises to the taskbar instead of exiting */
+static BOOL g_quitting;           /* a real exit was asked for (Exit button, update, taskbar close while minimised) */
 
 static WinInfo g_wins[MAX_WINS]; static int g_nwins;   /* "one window" list */
 static WinInfo g_tmp[MAX_WINS];                        /* scratch */
@@ -276,23 +279,28 @@ static Ctl g_ctl[] = {
     { ID_ACC3, K_SWATCH, 1, P_ALL, 1, L"Orange", 218, 143, 30, 30 },
     { ID_ACC4, K_SWATCH, 1, P_ALL, 1, L"Pink", 254, 143, 30, 30 },
     { ID_ACC5, K_SWATCH, 1, P_ALL, 1, L"Red", 290, 143, 30, 30 },
-    { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 198, 368, 132 },
+    { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 198, 368, 172 },
     { ID_NONE, K_TITLE, 1, P_ALL, 1, L"Behaviour", 32, 210, 200, 20 },
     { ID_TOPMOST, K_TOGGLE, 1, P_ALL, 1, L"Keep App Resizer on top", 32, 236, 336, 28 },
     { ID_STARTUP, K_TOGGLE, 1, P_ALL, 1, L"Start with Windows (minimised)", 32, 264, 336, 28 },
     { ID_HOTKEYS, K_TOGGLE, 1, P_ALL, 1, L"Global hotkeys (Ctrl+Alt+T, P, S, Up, Down)", 32, 292, 336, 28 },
-    { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 342, 368, 140 },
-    { ID_NONE, K_TITLE, 1, P_ALL, 1, g_upd_title, 32, 354, 336, 20 },
-    { ID_UPD_AUTO, K_TOGGLE, 1, P_ALL, 1, L"Check for updates when App Resizer starts", 32, 380, 336, 28 },
-    { ID_UPD_CHECK, K_BTN, 1, P_ALL, 1, L"Check now", 32, 416, 104, 32 },
-    { ID_UPD_PAGE, K_BTN, 1, P_ALL, 1, L"Release notes", 144, 416, 120, 32 },
-    { ID_NONE, K_SUB, 1, P_ALL, 1, g_upd_status, 32, 454, 336, 20 },
-    { ID_OPEN_FOLDER, K_GHOST, 1, P_ALL, 0, L"\xE8B7\tOpen settings folder", 16, 496, 190, 36 },
-    { ID_DONE, K_PRIMARY, 1, P_ALL, 0, L"Done", 284, 496, 100, 36 },
+    { ID_NONE, K_TEXT, 1, P_ALL, 1, L"Close button", 32, 326, 90, 32 },
+    { ID_NONE, K_TRACK, 1, P_ALL, 1, NULL, 128, 326, 240, 32 },
+    { ID_CLOSE_MIN, K_TAB, 1, P_ALL, 1, L"Minimise to taskbar", 131, 329, 150, 26 },
+    { ID_CLOSE_EXIT, K_TAB, 1, P_ALL, 1, L"Exit", 281, 329, 84, 26 },
+    { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 382, 368, 140 },
+    { ID_NONE, K_TITLE, 1, P_ALL, 1, g_upd_title, 32, 394, 336, 20 },
+    { ID_UPD_AUTO, K_TOGGLE, 1, P_ALL, 1, L"Check for updates when App Resizer starts", 32, 420, 336, 28 },
+    { ID_UPD_CHECK, K_BTN, 1, P_ALL, 1, L"Check now", 32, 456, 104, 32 },
+    { ID_UPD_PAGE, K_BTN, 1, P_ALL, 1, L"Release notes", 144, 456, 120, 32 },
+    { ID_NONE, K_SUB, 1, P_ALL, 1, g_upd_status, 32, 494, 336, 20 },
+    { ID_OPEN_FOLDER, K_GHOST, 1, P_ALL, 0, L"\xE8B7\tSettings folder", 16, 536, 150, 36 },
+    { ID_QUIT, K_GHOST, 1, P_ALL, 0, L"\xE7E8\tExit app", 168, 536, 108, 36 },
+    { ID_DONE, K_PRIMARY, 1, P_ALL, 0, L"Done", 284, 536, 100, 36 },
 };
 #define NCTL (int)(sizeof g_ctl / sizeof g_ctl[0])
 static const int CLIENT_W[2] = { 560, 400 };
-static const int CLIENT_H[2] = { 664, 548 };
+static const int CLIENT_H[2] = { 664, 588 };
 
 /* ================================================================== helpers */
 static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
@@ -879,6 +887,7 @@ static void save_settings(void)
     ini_set_int(L"theme", g_theme);
     ini_set_int(L"accent", g_accent);
     ini_set_int(L"topmost", g_topmost);
+    ini_set_int(L"close_min", g_close_min);
     ini_set_int(L"hotkeys", g_hotkeys);
     ini_set_int(L"page", g_page);
 }
@@ -2180,6 +2189,8 @@ static void sync_settings_states(void)
     set_state(ID_TH_DARK, g_theme == 2);
     for (int i = 0; i < 6; i++) set_state(ID_ACC0 + i, g_accent == i);
     set_state(ID_TOPMOST, g_topmost);
+    set_state(ID_CLOSE_MIN, g_close_min);
+    set_state(ID_CLOSE_EXIT, !g_close_min);
     set_state(ID_STARTUP, startup_enabled());
     set_state(ID_HOTKEYS, g_hotkeys);
     set_state(ID_UPD_AUTO, ini_int(L"check_updates", 1));
@@ -2482,6 +2493,7 @@ static void on_downloaded(UpdateInfo *u)
     ini_set(L"skip_version", L"");
     free(u);
     g_relaunch = TRUE;
+    g_quitting = TRUE;
     if (g_settings) DestroyWindow(g_settings);
     SendMessageW(g_main, WM_CLOSE, 0, 0);
 }
@@ -2572,6 +2584,17 @@ static void on_command(int id, int code)
     case ID_ACC0: case ID_ACC1: case ID_ACC2: case ID_ACC3: case ID_ACC4: case ID_ACC5:
         g_accent = id - ID_ACC0; sync_settings_states(); apply_theme(); save_settings(); break;
     case ID_TOPMOST: g_topmost = checked(ID_TOPMOST); apply_topmost(); save_settings(); break;
+    case ID_CLOSE_MIN: case ID_CLOSE_EXIT:
+        g_close_min = id == ID_CLOSE_MIN;
+        set_state(ID_CLOSE_MIN, g_close_min);
+        set_state(ID_CLOSE_EXIT, !g_close_min);
+        save_settings();
+        break;
+    case ID_QUIT:
+        g_quitting = TRUE;
+        if (g_settings) DestroyWindow(g_settings);
+        SendMessageW(g_main, WM_CLOSE, 0, 0);
+        break;
     case ID_STARTUP: set_startup(checked(ID_STARTUP)); set_state(ID_STARTUP, startup_enabled()); break;
     case ID_HOTKEYS: g_hotkeys = checked(ID_HOTKEYS); register_hotkeys(); save_settings(); break;
     case ID_UPD_AUTO: ini_set_int(L"check_updates", checked(ID_UPD_AUTO)); break;
@@ -2852,6 +2875,13 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_CLOSE: {
         RECT wr;
+        /* close button minimises; closing it from the taskbar while it is already minimised still exits */
+        if (g_close_min && !g_quitting && !IsIconic(hwnd)) {
+            if (GetWindowRect(hwnd, &wr)) { ini_set_int(L"winx", wr.left); ini_set_int(L"winy", wr.top); }
+            save_settings();
+            ShowWindow(hwnd, SW_MINIMIZE);
+            return 0;
+        }
         if (!IsIconic(hwnd) && GetWindowRect(hwnd, &wr)) { ini_set_int(L"winx", wr.left); ini_set_int(L"winy", wr.top); }
         save_settings();
         DestroyWindow(hwnd);
@@ -2905,6 +2935,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     g_theme = ini_int(L"theme", 0);
     g_accent = ini_int(L"accent", 0);
     g_topmost = ini_int(L"topmost", 0);
+    g_close_min = ini_int(L"close_min", 1);
     g_hotkeys = ini_int(L"hotkeys", 1);
     apply_theme();
 
