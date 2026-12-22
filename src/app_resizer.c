@@ -75,6 +75,8 @@ enum { TIMER_DRAG = 1, TIMER_DRAG_FINAL, TIMER_KEEP_MOVE, TIMER_SWAP_PICK };
 #define WM_APP_SETGRID (WM_APP + 1)   /* wParam cols, lParam rows (0 = Auto); used by tests */
 #define WM_APP_UPDATE (WM_APP + 2)    /* lParam: UpdateInfo* from the check thread */
 #define WM_APP_DOWNLOADED (WM_APP + 3) /* lParam: UpdateInfo* from the download thread */
+#define WM_APP_TRAY (WM_APP + 4)       /* notification-area icon events */
+enum { TRAY_OPEN = 1, TRAY_EXIT };
 
 /* control kinds */
 enum { K_CARD, K_HEADER, K_TITLE, K_TEXT, K_SUB, K_DYN, K_DYNSUB, K_STATUS, K_TRACK, K_KEYS,
@@ -115,7 +117,9 @@ static int g_theme;          /* 0 system, 1 light, 2 dark */
 static int g_accent;         /* index into ACCENTS */
 static int g_page = P_GRID;
 static BOOL g_hotkeys = TRUE, g_topmost = FALSE;
-static BOOL g_close_min = TRUE;   /* the close button minimises to the taskbar instead of exiting */
+static BOOL g_close_min = TRUE;   /* the close button hides App Resizer to its notification-area icon instead of exiting */
+static BOOL g_tray_on;            /* the notification-area icon is showing */
+static UINT g_msg_taskbar_created;
 static BOOL g_quitting;           /* a real exit was asked for (Exit button, update, taskbar close while minimised) */
 
 static WinInfo g_wins[MAX_WINS]; static int g_nwins;   /* "one window" list */
@@ -286,7 +290,7 @@ static Ctl g_ctl[] = {
     { ID_HOTKEYS, K_TOGGLE, 1, P_ALL, 1, L"Global hotkeys (Ctrl+Alt+T, P, S, Up, Down)", 32, 292, 336, 28 },
     { ID_NONE, K_TEXT, 1, P_ALL, 1, L"Close button", 32, 326, 90, 32 },
     { ID_NONE, K_TRACK, 1, P_ALL, 1, NULL, 128, 326, 240, 32 },
-    { ID_CLOSE_MIN, K_TAB, 1, P_ALL, 1, L"Minimise to taskbar", 131, 329, 150, 26 },
+    { ID_CLOSE_MIN, K_TAB, 1, P_ALL, 1, L"Hide to tray icon", 131, 329, 150, 26 },
     { ID_CLOSE_EXIT, K_TAB, 1, P_ALL, 1, L"Exit", 281, 329, 84, 26 },
     { ID_NONE, K_CARD, 1, P_ALL, 0, NULL, 16, 382, 368, 140 },
     { ID_NONE, K_TITLE, 1, P_ALL, 1, g_upd_title, 32, 394, 336, 20 },
@@ -2505,6 +2509,57 @@ static void on_downloaded(UpdateInfo *u)
     SendMessageW(g_main, WM_CLOSE, 0, 0);
 }
 
+/* ================================================================== tray icon */
+static void tray_set(BOOL on)
+{
+    NOTIFYICONDATAW nd = { sizeof nd };
+    nd.hWnd = g_main;
+    nd.uID = 1;
+    if (!g_main) return;
+    if (!on) {
+        if (g_tray_on) Shell_NotifyIconW(NIM_DELETE, &nd);
+        g_tray_on = FALSE;
+        return;
+    }
+    nd.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    nd.uCallbackMessage = WM_APP_TRAY;
+    nd.hIcon = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    lstrcpynW(nd.szTip, APP_TITLE L" " APP_VERSION, 128);
+    if (!g_tray_on) g_tray_on = Shell_NotifyIconW(NIM_ADD, &nd);
+    else Shell_NotifyIconW(NIM_MODIFY, &nd);
+    if (nd.hIcon) DestroyIcon(nd.hIcon);
+}
+
+static void show_main(void)
+{
+    if (IsIconic(g_main)) ShowWindow(g_main, SW_RESTORE);
+    else ShowWindow(g_main, SW_SHOW);
+    SetForegroundWindow(g_main);
+}
+
+static void tray_menu(void)
+{
+    POINT p;
+    HMENU m = CreatePopupMenu();
+    if (!m) return;
+    AppendMenuW(m, MF_STRING, TRAY_OPEN, L"Open App Resizer");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, TRAY_EXIT, L"Exit");
+    SetMenuDefaultItem(m, TRAY_OPEN, FALSE);
+    GetCursorPos(&p);
+    SetForegroundWindow(g_main);   /* so the menu closes when you click elsewhere */
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, p.x, p.y, 0, g_main, NULL);
+    PostMessageW(g_main, WM_NULL, 0, 0);
+    DestroyMenu(m);
+    if (cmd == TRAY_OPEN) show_main();
+    else if (cmd == TRAY_EXIT) {
+        g_quitting = TRUE;
+        if (g_settings) DestroyWindow(g_settings);
+        SendMessageW(g_main, WM_CLOSE, 0, 0);
+    }
+}
+
 /* ================================================================== commands */
 static void on_command(int id, int code)
 {
@@ -2595,6 +2650,7 @@ static void on_command(int id, int code)
         g_close_min = id == ID_CLOSE_MIN;
         set_state(ID_CLOSE_MIN, g_close_min);
         set_state(ID_CLOSE_EXIT, !g_close_min);
+        tray_set(g_close_min);
         save_settings();
         break;
     case ID_QUIT:
@@ -2882,11 +2938,13 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_CLOSE: {
         RECT wr;
-        /* close button minimises; closing it from the taskbar while it is already minimised still exits */
+        /* close button hides to the tray icon; closing it from the taskbar while it is minimised still exits */
         if (g_close_min && !g_quitting && !IsIconic(hwnd)) {
             if (GetWindowRect(hwnd, &wr)) { ini_set_int(L"winx", wr.left); ini_set_int(L"winy", wr.top); }
             save_settings();
-            ShowWindow(hwnd, SW_MINIMIZE);
+            if (g_settings) DestroyWindow(g_settings);
+            tray_set(TRUE);
+            ShowWindow(hwnd, SW_HIDE);
             return 0;
         }
         if (!IsIconic(hwnd) && GetWindowRect(hwnd, &wr)) { ini_set_int(L"winx", wr.left); ini_set_int(L"winy", wr.top); }
@@ -2894,11 +2952,22 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DestroyWindow(hwnd);
         return 0;
     }
+    case WM_APP_TRAY:
+        switch (LOWORD(lp)) {
+        case WM_LBUTTONUP: case NIN_SELECT: case NIN_KEYSELECT: show_main(); break;
+        case WM_RBUTTONUP: case WM_CONTEXTMENU: tray_menu(); break;
+        }
+        return 0;
     case WM_DESTROY:
+        tray_set(FALSE);
         for (int i = HK_TILE; i <= HK_SWAP; i++) UnregisterHotKey(hwnd, i);
         set_drag_unlock(FALSE);
         keep_stop_all();
         PostQuitMessage(0);
+        return 0;
+    }
+    if (msg == g_msg_taskbar_created && g_msg_taskbar_created) {   /* Explorer restarted: put the icon back */
+        if (g_tray_on) { g_tray_on = FALSE; tray_set(TRUE); }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -2920,7 +2989,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         if (other) { ShowWindow(other, SW_RESTORE); SetForegroundWindow(other); }
         return 0;
     }
-    if (cmd && wcsstr(cmd, L"--minimized")) show = SW_SHOWMINNOACTIVE;
+    BOOL start_min = cmd && wcsstr(cmd, L"--minimized");
+    if (start_min) show = SW_SHOWMINNOACTIVE;
     GetModuleFileNameW(NULL, g_exe, MAX_PATH);
     {
         wchar_t old[MAX_PATH + 8];
@@ -2973,6 +3043,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                                 x, y, 560, 560, NULL, NULL, inst, NULL);
     if (!hwnd) return 1;
+    g_msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    if (g_close_min) tray_set(TRUE);
+    if (start_min && g_close_min) show = SW_HIDE;   /* starting with Windows: just the tray icon */
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
     if (cmd && wcsstr(cmd, L"--updated")) status(L"Updated to version %ls.", APP_VERSION);
